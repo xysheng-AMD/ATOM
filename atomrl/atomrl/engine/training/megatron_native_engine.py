@@ -89,6 +89,48 @@ def _freeze_moe_router(module: torch.nn.Module) -> None:
         p.requires_grad_(False)
 
 
+def _skip_frozen_router_wgrad() -> None:
+    """Have Megatron's router gating skip the weight gradient of a frozen router.
+
+    ``RouterGatingLinearFunction.backward`` returns a weight gradient whether the
+    weight wants one or not, and autograd discards it for a frozen router. With
+    ``moe_router_dtype: fp64`` it is an fp64 GEMM reducing over every token of the
+    micro batch, the slowest op of the router: 1.9 ms per Qwen3-30B-A3B layer per
+    16k tokens on MI355X, against 0.35 ms for the forward. The input gradient is
+    computed by the same ops as before, so the backward is bit for bit the same.
+    """
+    from megatron.core.transformer.moe import moe_utils
+
+    fn = moe_utils.RouterGatingLinearFunction
+    if getattr(fn, "_atomrl_frozen_wgrad", False):
+        return
+    full = fn.backward
+
+    def backward(ctx, grad_output):
+        if ctx.needs_input_grad[1]:
+            return full(ctx, grad_output)
+        inp, weight, bias = ctx.saved_tensors
+        grad = grad_output.view(-1, grad_output.shape[-1])
+        if moe_utils.te_general_gemm is not None and ctx.router_dtype != torch.float64:
+            grad_input = moe_utils.te_general_gemm(
+                weight.to(ctx.router_dtype),
+                grad,
+                ctx.router_dtype,
+                layout="NN",
+                grad=True,
+            )[0]
+        else:
+            grad_input = torch.mm(grad, weight.to(ctx.router_dtype))
+        grad_bias = None
+        if bias is not None and ctx.needs_input_grad[2]:
+            grad_bias = grad.sum(dim=0).to(ctx.weight_dtype)
+        return grad_input.to(ctx.input_dtype).view(*inp.shape), None, grad_bias, None
+
+    fn.backward = staticmethod(backward)
+    fn._atomrl_full_backward = full
+    fn._atomrl_frozen_wgrad = True
+
+
 def _allow_rocm_te_recipes() -> None:
     """Let Megatron's FP8 extra-state unpickler load ROCm TE's recipe objects.
 
@@ -789,6 +831,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         )
         if bool(ec.get("freeze_moe_router", False)):
             _freeze_moe_router(self.module)
+            _skip_frozen_router_wgrad()
         self._ddp = DDP(config=tfcfg, ddp_config=ddp_cfg, module=self.module)
 
         opt_kwargs = {}

@@ -51,3 +51,74 @@ def test_actor_passes_the_flag_to_the_engine() -> None:
     assert '"freeze_moe_router": meg_cfg.get("freeze_moe_router", False)' in (
         inspect.getsource(AtomActorWorker)
     )
+
+
+def _gating_grads(monkeypatch, *, frozen: bool, patched: bool):
+    """Input and weight gradients of Megatron's fp64 router gating, and how many
+    matmuls its backward ran."""
+    moe_utils = pytest.importorskip(
+        "megatron.core.transformer.moe.moe_utils", exc_type=ImportError
+    )
+    cls = moe_utils.RouterGatingLinearFunction
+    original = getattr(cls, "_atomrl_full_backward", None)
+    monkeypatch.setattr(
+        cls,
+        "backward",
+        staticmethod(original) if original else cls.__dict__["backward"],
+    )
+    monkeypatch.setattr(cls, "_atomrl_frozen_wgrad", False, raising=False)
+    if patched:
+        eng._skip_frozen_router_wgrad()
+    torch.manual_seed(0)
+    inp = torch.randn(2, 6, 16, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(8, 16, dtype=torch.bfloat16, requires_grad=not frozen)
+    out = moe_utils.router_gating_linear(inp, weight, None, torch.float64)
+    grad_out = torch.randn_like(out)
+    calls = []
+    real_mm = torch.mm
+
+    def counting_mm(*args, **kwargs):
+        calls.append(args[0].shape)
+        return real_mm(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "mm", counting_mm)
+    out.backward(grad_out)
+    monkeypatch.setattr(torch, "mm", real_mm)
+    return inp.grad, weight.grad, len(calls)
+
+
+def test_a_frozen_router_skips_its_fp64_weight_gradient(monkeypatch) -> None:
+    """The weight gradient of a frozen router is an fp64 GEMM over every token
+    that autograd throws away; skipping it leaves the input gradient bit for bit."""
+    want, _, full_mms = _gating_grads(monkeypatch, frozen=True, patched=False)
+    got, weight_grad, mms = _gating_grads(monkeypatch, frozen=True, patched=True)
+    assert full_mms == 2
+    assert mms == 1
+    assert weight_grad is None
+    assert torch.equal(got, want)
+
+
+def test_a_trained_router_keeps_its_weight_gradient(monkeypatch) -> None:
+    want_in, want_w, _ = _gating_grads(monkeypatch, frozen=False, patched=False)
+    got_in, got_w, mms = _gating_grads(monkeypatch, frozen=False, patched=True)
+    assert mms == 2
+    assert torch.equal(got_in, want_in)
+    assert torch.equal(got_w, want_w)
+
+
+def test_skipping_the_frozen_weight_gradient_installs_once(monkeypatch) -> None:
+    moe_utils = pytest.importorskip(
+        "megatron.core.transformer.moe.moe_utils", exc_type=ImportError
+    )
+    cls = moe_utils.RouterGatingLinearFunction
+    original = getattr(cls, "_atomrl_full_backward", None)
+    monkeypatch.setattr(
+        cls,
+        "backward",
+        staticmethod(original) if original else cls.__dict__["backward"],
+    )
+    monkeypatch.setattr(cls, "_atomrl_frozen_wgrad", False, raising=False)
+    eng._skip_frozen_router_wgrad()
+    first = cls.__dict__["backward"]
+    eng._skip_frozen_router_wgrad()
+    assert cls.__dict__["backward"] is first
