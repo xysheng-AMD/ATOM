@@ -131,6 +131,45 @@ def _skip_frozen_router_wgrad() -> None:
     fn._atomrl_frozen_wgrad = True
 
 
+def _cast_expert_probs(module: torch.nn.Module, dtype: str) -> None:
+    """Hand the MoE experts fp32 routing probabilities from an fp64 router.
+
+    With ``moe_router_dtype: fp64`` the probabilities reach the experts in fp64, so
+    the probability-weighted activation (``swiglu(y) * probs``) and its backward run
+    in fp64 over the whole permuted activation: 5.5 ms per Qwen3-30B-A3B layer per
+    16k tokens on MI355X, against 3.0 ms with fp32 probabilities. The router's
+    logits, softmax and top-k stay fp64; only the weighting changes, which moves
+    about 4e-6 of the bf16 activations by one ulp.
+    """
+    if dtype != "fp32":
+        raise ValueError(
+            f"moe_expert_probs_dtype: only 'fp32' is supported, got {dtype!r}"
+        )
+    experts = [m for n, m in module.named_modules() if n.endswith(".mlp.experts")]
+    if not experts:
+        raise ValueError("moe_expert_probs_dtype: the model has no MoE experts")
+
+    def cast(_module, args, kwargs):
+        probs = args[2] if len(args) > 2 else kwargs.get("permuted_probs")
+        if probs is None or probs.dtype != torch.float64:
+            return None
+        if len(args) > 2:
+            return (*args[:2], probs.float(), *args[3:]), kwargs
+        return args, {**kwargs, "permuted_probs": probs.float()}
+
+    for m in experts:
+        if not getattr(m, "_atomrl_fp32_probs", False):
+            m.register_forward_pre_hook(cast, with_kwargs=True)
+            m._atomrl_fp32_probs = True
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        # print, not logger: Ray forwards worker stdout, not log records.
+        print(
+            f"[MegatronNativeEngine] {len(experts)} MoE expert modules take fp32 "
+            "routing probabilities (moe_expert_probs_dtype: fp32)",
+            flush=True,
+        )
+
+
 def _allow_rocm_te_recipes() -> None:
     """Let Megatron's FP8 extra-state unpickler load ROCm TE's recipe objects.
 
@@ -832,6 +871,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if bool(ec.get("freeze_moe_router", False)):
             _freeze_moe_router(self.module)
             _skip_frozen_router_wgrad()
+        if ec.get("moe_expert_probs_dtype"):
+            _cast_expert_probs(self.module, str(ec["moe_expert_probs_dtype"]))
         self._ddp = DDP(config=tfcfg, ddp_config=ddp_cfg, module=self.module)
 
         opt_kwargs = {}

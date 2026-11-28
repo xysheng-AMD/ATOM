@@ -239,6 +239,10 @@ class MegatronConfig:
     moe_router_bias_update_rate: float | None = None
     # Keep the router at its initial weights (NeMo-RL's GRPO default).
     freeze_moe_router: bool = False
+    # "fp32": the experts get fp32 routing probabilities from an fp64 router, so the
+    # probability-weighted activation runs in fp32 (about 4e-6 of the bf16
+    # activations move by one ulp). None keeps the router's dtype.
+    moe_expert_probs_dtype: str | None = None
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``

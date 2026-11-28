@@ -186,6 +186,7 @@ class MegatronConfig:
     moe_aux_loss_coeff: float = 0.0  # 0 keeps RL loss unchanged
     moe_router_bias_update_rate: float | None = None
     freeze_moe_router: bool = False
+    moe_expert_probs_dtype: str | None = None
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``.
