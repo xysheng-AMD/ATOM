@@ -249,6 +249,10 @@ class MegatronConfig:
     # an expert runs changes. Not with dist checkpoints; a rank-local checkpoint
     # resumes only with the same counts file and EP size.
     moe_expert_placement: str | None = None
+    # Sort the router's top-k in no-grad (log-prob / reference) forwards too, as
+    # training forwards do; unsorted, ROCm's order varies and those forwards do
+    # not reproduce bit for bit.
+    moe_router_sorted_topk: bool = False
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``

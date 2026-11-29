@@ -178,6 +178,35 @@ def _cast_expert_probs(module: torch.nn.Module, dtype: str) -> None:
         )
 
 
+def _sort_router_topk() -> None:
+    """Have Megatron's router sort its top-k in no-grad forwards too.
+
+    ``topk_routing_with_score_function`` asks ``torch.topk`` for sorted output
+    only when grad is enabled. Unsorted, ROCm returns a token's top-k in an
+    order that varies from run to run, and the softmax over them sums in that
+    order, so the routing probabilities of a log-prob or reference forward
+    change in their last bits between two identical calls; MoE amplifies that
+    (Qwen3-30B-A3B: 85% of token log-probs differ, by 0.03 on average). Under
+    ``enable_grad`` nothing here records a graph: the logits of a no-grad
+    forward do not require grad.
+    """
+    from megatron.core.transformer.moe import router
+
+    fn = router.topk_routing_with_score_function
+    if getattr(fn, "_atomrl_sorted_topk", False):
+        return
+
+    def sorted_topk_routing(*args, **kwargs):
+        if torch.is_grad_enabled():
+            return fn(*args, **kwargs)
+        with torch.enable_grad():
+            return fn(*args, **kwargs)
+
+    sorted_topk_routing._atomrl_sorted_topk = True
+    sorted_topk_routing._atomrl_unsorted = fn
+    router.topk_routing_with_score_function = sorted_topk_routing
+
+
 def _allow_rocm_te_recipes() -> None:
     """Let Megatron's FP8 extra-state unpickler load ROCm TE's recipe objects.
 
@@ -733,6 +762,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             ec, tfcfg, ep
         )
         self._expert_load_dump = ec.get("moe_expert_load_dump") or None
+        if ec.get("moe_router_sorted_topk"):
+            if not self._is_moe:
+                raise ValueError("moe_router_sorted_topk needs a MoE model")
+            _sort_router_topk()
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline

@@ -189,6 +189,7 @@ class MegatronConfig:
     moe_expert_probs_dtype: str | None = None
     moe_expert_load_dump: str | None = None
     moe_expert_placement: str | None = None
+    moe_router_sorted_topk: bool = False
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``.

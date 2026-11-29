@@ -392,6 +392,7 @@ class AtomActorWorker(BaseWorker):
                 "moe_expert_probs_dtype": meg_cfg.get("moe_expert_probs_dtype", None),
                 "moe_expert_load_dump": meg_cfg.get("moe_expert_load_dump", None),
                 "moe_expert_placement": meg_cfg.get("moe_expert_placement", None),
+                "moe_router_sorted_topk": meg_cfg.get("moe_router_sorted_topk", False),
                 "moe_token_dispatcher_type": meg_cfg.get(
                     "moe_token_dispatcher_type", "alltoall"
                 ),
