@@ -2301,7 +2301,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     if hasattr(output_tensor, "logits")
                     else output_tensor
                 )
-                logits = lt.reshape(-1, lt.shape[-1]).float() / temperature
+                logits = lt.reshape(-1, lt.shape[-1]).float()
+                if temperature != 1.0:
+                    # x / 1.0 is x; skipping it saves a [tokens, vocab] fp32 copy
+                    # in the forward and another in the backward.
+                    logits = logits / temperature
                 bin_loss = None
                 agg = {
                     "loss": 0.0,
