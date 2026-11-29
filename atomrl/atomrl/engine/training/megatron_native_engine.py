@@ -57,6 +57,14 @@ from atomrl.engine.training.model_registry import (
     ModelCaps,
     hf_num_experts,
 )
+from atomrl.engine.training.moe_expert_placement import (
+    ExpertLoadCounter,
+    ExpertPlacement,
+    balanced_placement,
+    busiest_rank_share,
+    install_router_hooks,
+    read_load_file,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -721,6 +729,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             # vocab-parallel log-prob; that optimization is phase 2a-optional.)
             parallel_output=False,
         )
+        self._expert_placement, self._expert_load_counter = self._moe_expert_placement(
+            ec, tfcfg, ep
+        )
+        self._expert_load_dump = ec.get("moe_expert_load_dump") or None
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -786,6 +798,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
             del meg_state
             self.module = model.cuda()
+            if self._expert_placement or self._expert_load_counter:
+                install_router_hooks(
+                    self.module,
+                    _pp_layer_offset(self.module),
+                    int(tfcfg.moe_router_topk),
+                    self._expert_placement,
+                    self._expert_load_counter,
+                )
         self._tfcfg = tfcfg
 
         if fp8_kwargs:
@@ -1006,6 +1026,69 @@ class MegatronNativeEngine(MegatronBaseEngine):
         del meg_full
         return local_sd
 
+    def _moe_expert_placement(self, ec, tfcfg, ep: int):
+        """``(ExpertPlacement | None, ExpertLoadCounter | None)`` from engine_config.
+
+        ``moe_expert_load_dump`` counts routed tokens per expert;
+        ``moe_expert_placement`` places experts by such counts
+        (see ``moe_expert_placement``).
+        """
+        place_path = ec.get("moe_expert_placement") or None
+        dump_path = ec.get("moe_expert_load_dump") or None
+        if not (place_path or dump_path):
+            return None, None
+        if not (self._is_moe and self._caps.supports_hf_bridge):
+            raise ValueError(
+                "moe_expert_placement / moe_expert_load_dump need a MoE model "
+                "loaded from HF weights"
+            )
+        counter = (
+            ExpertLoadCounter(int(tfcfg.num_layers), self._num_experts)
+            if dump_path
+            else None
+        )
+        if not place_path:
+            return None, counter
+        unsupported = {
+            "a dispatcher other than alltoall": tfcfg.moe_token_dispatcher_type
+            != "alltoall",
+            "moe_permute_fusion off": not tfcfg.moe_permute_fusion,
+            "routing replay (R3)": self._r3_enabled,
+            "a router expert bias": bool(
+                getattr(tfcfg, "moe_router_enable_expert_bias", False)
+            ),
+            "FP8 routing-map padding": bool(
+                getattr(tfcfg, "moe_router_padding_for_fp8", False)
+            ),
+            "padding expert inputs to capacity": bool(
+                getattr(tfcfg, "moe_pad_expert_input_to_capacity", False)
+            ),
+        }
+        bad = [what for what, hit in unsupported.items() if hit]
+        if bad:
+            raise ValueError(f"moe_expert_placement does not support {', '.join(bad)}")
+        counts = read_load_file(str(place_path), self._num_experts)
+        perms = {layer: balanced_placement(c, ep) for layer, c in counts.items()}
+        if self._rank() == 0:
+            contiguous = list(range(self._num_experts))
+            before = sorted(
+                busiest_rank_share(c, contiguous, ep) for c in counts.values()
+            )
+            after = sorted(busiest_rank_share(counts[k], perms[k], ep) for k in counts)
+            print(
+                f"[MegatronNativeEngine] MoE expert placement from {place_path}: "
+                f"{len(perms)} layers over EP={ep}; busiest rank's share of the counted "
+                f"load (median layer) {before[len(before) // 2]:.3f} -> "
+                f"{after[len(after) // 2]:.3f} of the mean",
+                flush=True,
+            )
+        return ExpertPlacement(perms, self._num_experts), counter
+
+    def _global_expert(self, layer: int, slot: int) -> int:
+        """HF expert index held by expert slot ``slot`` (``ep_rank * num_local + i``)."""
+        placement = getattr(self, "_expert_placement", None)
+        return slot if placement is None else placement.expert(layer, slot)
+
     # ---- MoE weight loading: HF -> this (TP+PP+EP+ETP) rank's shard ----
     def _shard_hf_for_moe(self, model, hf_state: dict) -> dict:
         """Build this rank's MoE Megatron state dict from full HF weights.
@@ -1046,7 +1129,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 local_e, which_fc = exp
                 m = _LAYER_RE.search(name)
                 global_layer = int(m.group(2)) + offset
-                global_e = ep_rank * num_local + local_e
+                global_e = self._global_expert(
+                    global_layer, ep_rank * num_local + local_e
+                )
                 if which_fc == "1":
                     full = hf_expert_fc1(
                         hf_state, d, global_layer, global_e
@@ -1226,6 +1311,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 shape[split_dim] *= etp
             out_shape = tuple(shape)
             if stack_experts and ep > 1:
+                if getattr(self, "_expert_placement", None) is not None:
+                    raise NotImplementedError(
+                        "expert stacks assume experts e, e + num_local, ...; "
+                        "set ATOMRL_WEIGHT_SYNC_STACK_EXPERTS=0 with moe_expert_placement"
+                    )
                 stack_name = relabel_expert_index(
                     name,
                     stacked_expert_index(local_e, num_local),
@@ -1254,8 +1344,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
                 continue
             outputs = []
+            layer = int(_LAYER_RE.search(name).group(2)) + offset
             for j in range(max(ep, 1)):
-                global_e = j * num_local + local_e
+                global_e = self._global_expert(layer, j * num_local + local_e)
                 outputs.append(
                     StageOutput(
                         name=_to_global_key(
@@ -2147,7 +2238,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return self._pp_update_policy(batch)
         if self._pp == 1 and self._cp == 1 and not getattr(self, "_is_moe", False):
             return super().engine_update_policy(batch)
-        return self._pp_update_policy(batch)
+        out = self._pp_update_policy(batch)
+        if getattr(self, "_expert_load_counter", None) is not None:
+            self._expert_load_counter.dump(str(self._expert_load_dump))
+        return out
 
     def _pp_update_policy(self, batch) -> dict[str, float]:
         from megatron.core.pipeline_parallel import get_forward_backward_func
@@ -2477,6 +2571,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
         which the torch_dist save strategy rejects. gather_scatter is torch_dist
         compatible and still supports DP-resharding on load.
         """
+        if getattr(self, "_expert_placement", None) is not None:
+            raise NotImplementedError(
+                "dist checkpoints name experts by Megatron's contiguous layout, "
+                "which moe_expert_placement replaces"
+            )
         model_ssd = self.module.sharded_state_dict()
         opt_ssd = self.optimizer.sharded_state_dict(
             model_ssd,
