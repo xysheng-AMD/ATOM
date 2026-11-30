@@ -358,6 +358,9 @@ examples:
       # As B1: a sleeping colocated ATOM must return its memory.
       PYTORCH_ALLOC_CONF: ""
       PYTORCH_CUDA_ALLOC_CONF: ""
+      # AtomRL turns ATOM's custom all-reduce off for TP > 1, and AITER's all-gather
+      # then asserts in the lm_head gather (as GRPO's grpo-qwen3moe-atom-2node).
+      ATOMRL_DISABLE_CUSTOM_AR: "0"
     smoke:
       config: configs/grpo_qwen3_32b_onpolicy_2node.yaml
       overrides: *colocated
@@ -462,6 +465,7 @@ examples:
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
       PYTORCH_ALLOC_CONF: ""
       PYTORCH_CUDA_ALLOC_CONF: ""
+      ATOMRL_DISABLE_CUSTOM_AR: "0"  # as Q32-ON: ATOM TP8
     smoke:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_4node.yaml
       overrides: &colocated4
