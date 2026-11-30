@@ -340,3 +340,107 @@ examples:
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
       config: configs/grpo_qwen3_8b_onpolicy_fp8gen_1node.yaml
+
+  # ---- Qwen3-32B: two nodes on-policy, four nodes 1-step off ----
+  - id: grpoperf-qwen3-32b-onpolicy-2node
+    aliases: ["Q32-ON"]
+    title: "Q32-ON: Qwen3-32B on-policy, 16 GPUs, Megatron native TP2 x DP8 + colocated ATOM TP2 x 8"
+    needs: [rdma]
+    compile_cache_key: grpoperf Qwen3-32B bf16
+    requires: &qwen3_32b
+      - models/Qwen3-32B
+      - data/omi2_train_1M/train.parquet
+      - data/omi2_train_1M/val.parquet
+    env: &q32_colocated
+      MODEL_PATH: "{data_root}/models/Qwen3-32B"
+      WEIGHT_SYNC_BACKEND: auto
+      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      # As B1: a sleeping colocated ATOM must return its memory.
+      PYTORCH_ALLOC_CONF: ""
+      PYTORCH_CUDA_ALLOC_CONF: ""
+    smoke:
+      config: configs/grpo_qwen3_32b_onpolicy_2node.yaml
+      overrides: *colocated
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_32b_onpolicy_2node.yaml
+      overrides: *colocated
+
+  - id: grpoperf-qwen3-32b-onpolicy-fp8gen-2node
+    aliases: ["Q32-ON-F8"]
+    title: "Q32-ON-F8: Q32-ON with FP8 generation (ATOM online per_block_fp8)"
+    needs: [rdma]
+    compile_cache_key: grpoperf Qwen3-32B fp8
+    requires: *qwen3_32b
+    env: *q32_colocated
+    smoke:
+      config: configs/grpo_qwen3_32b_onpolicy_fp8gen_2node.yaml
+      overrides: *colocated
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_32b_onpolicy_fp8gen_2node.yaml
+      overrides: *colocated
+
+  - id: grpoperf-qwen3-32b-1stepoff-4node
+    aliases: ["Q32-OFF"]
+    title: "Q32-OFF: Qwen3-32B 1-step off, Megatron native TP2 x DP8 on two nodes, ATOM TP1 x 16 on the other two"
+    nodes: 4
+    compile_cache_key: grpoperf Qwen3-32B bf16
+    requires: *qwen3_32b
+    env: &q32_split
+      MODEL_PATH: "{data_root}/models/Qwen3-32B"
+      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+    smoke:
+      config: configs/grpo_qwen3_32b_1stepoff_4node.yaml
+      overrides: &split4
+        - cluster.num_nodes=4
+        - cluster.ray_address=auto
+        - controller.ray.actor.num_workers=16
+        - controller.ray.actor.process_on_nodes=[8,8]
+        - controller.ray.actor.topology_tags.node_ips={hosts[0].ip},{hosts[1].ip}
+        - controller.ray.rollout.num_workers=16
+        - controller.ray.rollout.process_on_nodes=[8,8]
+        - controller.ray.rollout.topology_tags.node_ips={hosts[2].ip},{hosts[3].ip}
+        - weight_sync.backend=rdma
+        - weight_sync.rdma.require_rdma=true
+        - weight_sync.rdma.interface={rdma.interface}
+        - weight_sync.rdma.hca={rdma.hca}
+        - weight_sync.rdma.gid_index={rdma.gid_index}
+        - val_steps=0
+        - checkpointing.save_steps=100000
+        - logger.wandb_enabled=false
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_32b_1stepoff_4node.yaml
+      overrides: *split4
+
+  - id: grpoperf-qwen3-32b-1stepoff-fp8gen-4node
+    aliases: ["Q32-OFF-F8"]
+    title: "Q32-OFF-F8: Q32-OFF with FP8 generation (ATOM online per_block_fp8)"
+    nodes: 4
+    compile_cache_key: grpoperf Qwen3-32B fp8
+    requires: *qwen3_32b
+    env: *q32_split
+    smoke:
+      config: configs/grpo_qwen3_32b_1stepoff_fp8gen_4node.yaml
+      overrides: *split4
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_32b_1stepoff_fp8gen_4node.yaml
+      overrides: *split4
