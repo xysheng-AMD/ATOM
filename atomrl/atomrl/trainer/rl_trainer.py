@@ -4713,6 +4713,18 @@ class RLTrainer:
             getattr(self.config.policy.generation.vllm_cfg, "temperature", 1.0) or 1.0
         )
         meta["max_token_len_per_gpu"] = int(self.config.policy.max_token_len_per_gpu)
+        # Shard rows as the update will (``_update_actor_with_ray``), so each worker
+        # packs the same micro batches in both. Packed differently, the GEMMs differ
+        # in the last bit, which a MoE router amplifies: Qwen3-30B-A3B's reference
+        # KL started at 1.7e-3 instead of 0 with identical weights.
+        perm = self._balanced_row_order(attention_mask, wg.num_workers)
+        if perm is not None:
+            sequences = sequences[perm]
+            attention_mask = attention_mask[perm]
+            if rollout_routed_experts is not None:
+                rollout_routed_experts = rollout_routed_experts[perm]
+            if rollout_routing is not None:
+                rollout_routing = [rollout_routing[i] for i in perm]
         req_tensors = {"input_ids": sequences.detach().cpu()}
         # CRITICAL: the worker must receive the padding mask, otherwise it runs the
         # forward over left-pad tokens with arange positions -> flat logits and
@@ -4751,10 +4763,44 @@ class RLTrainer:
             raise KeyError(
                 f"Expected log_probs/ref_log_probs in worker output, got keys={list(out.tensors.keys())}"
             )
+        ent = out.tensors.get("entropy") if want_entropy else None
+        if ent is not None:
+            ent = ent.to(self._device)
+        if perm is not None:
+            inv = torch.empty(len(perm), dtype=torch.long)
+            inv[torch.tensor(perm)] = torch.arange(len(perm))
+            logp = logp[inv.to(logp.device)]
+            if ent is not None:
+                ent = ent[inv.to(ent.device)]
         if want_entropy:
-            ent = out.tensors.get("entropy")
-            return logp, (ent.to(self._device) if ent is not None else None)
+            return logp, ent
         return logp
+
+    @staticmethod
+    def _balanced_row_order(
+        attention_mask: torch.Tensor | None, num_workers: int
+    ) -> list[int] | None:
+        """Row order giving each worker's contiguous shard similar tokens, or None
+        when rows stay as they are (see ``_balance_rows_across_workers``)."""
+        if attention_mask is None:
+            return None
+        n = int(attention_mask.shape[0])
+        if num_workers <= 1 or n < num_workers or n % num_workers:
+            return None
+        per_worker = n // num_workers
+        lens = attention_mask.sum(dim=1).long().tolist()
+        order = sorted(range(n), key=lambda i: -lens[i])
+        bins: list[list[int]] = [[] for _ in range(num_workers)]
+        loads = [0] * num_workers
+        for idx in order:
+            b = min(
+                (j for j in range(num_workers) if len(bins[j]) < per_worker),
+                key=lambda j: loads[j],
+            )
+            bins[b].append(idx)
+            loads[b] += lens[idx]
+        perm = [i for b in bins for i in b]
+        return None if perm == list(range(n)) else perm
 
     @staticmethod
     def _balance_rows_across_workers(batch: DataProto, num_workers: int) -> None:
@@ -4768,25 +4814,12 @@ class RLTrainer:
         equal-cardinality bins removes the straggler. Loss normalization uses the
         global token count, so it is invariant to this permutation.
         """
-        am = batch.tensors.get("attention_mask")
+        perm = RLTrainer._balanced_row_order(
+            batch.tensors.get("attention_mask"), num_workers
+        )
+        if perm is None:
+            return
         n = batch.batch_size
-        if am is None or num_workers <= 1 or n < num_workers or n % num_workers:
-            return
-        per_worker = n // num_workers
-        lens = am.sum(dim=1).long().tolist()
-        order = sorted(range(n), key=lambda i: -lens[i])
-        bins: list[list[int]] = [[] for _ in range(num_workers)]
-        loads = [0] * num_workers
-        for idx in order:
-            b = min(
-                (j for j in range(num_workers) if len(bins[j]) < per_worker),
-                key=lambda j: loads[j],
-            )
-            bins[b].append(idx)
-            loads[b] += lens[idx]
-        perm = [i for b in bins for i in b]
-        if perm == list(range(n)):
-            return
         batch.reorder(perm)
         for key, val in list(batch.meta.items()):
             if isinstance(val, list) and len(val) == n:
