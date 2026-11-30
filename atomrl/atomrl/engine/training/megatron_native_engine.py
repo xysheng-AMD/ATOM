@@ -651,6 +651,16 @@ class MegatronNativeEngine(MegatronBaseEngine):
             recompute_kwargs["recompute_num_layers"] = int(
                 ec.get("recompute_num_layers") or 1
             )
+        # Uneven pipeline stages, as Megatron splits them: the first and last
+        # stage's layer counts, the layers between shared evenly. The layer
+        # offsets weights are named by come from Megatron (`_pp_layer_offset`).
+        pp_stage_kwargs: dict = {}
+        for key in (
+            "num_layers_in_first_pipeline_stage",
+            "num_layers_in_last_pipeline_stage",
+        ):
+            if ec.get(key) is not None:
+                pp_stage_kwargs[key] = int(ec[key])
 
         if self._spec.build_config is not None:
             det = ec.get("deterministic_mode")
@@ -707,6 +717,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 # dispatchers pass the dense-model config validation that rejects
                 # the default allgather dispatcher under variable_seq_lengths.)
                 variable_seq_lengths=(pp > 1),
+                **pp_stage_kwargs,
                 **moe_dispatcher_kwargs(
                     ec,
                     tp=tp,

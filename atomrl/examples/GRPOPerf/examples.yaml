@@ -444,3 +444,39 @@ examples:
     full:
       config: configs/grpo_qwen3_32b_1stepoff_fp8gen_4node.yaml
       overrides: *split4
+
+  # ---- Qwen3-235B-A22B, four nodes (half NeMo-RL's 64 GPUs) ----
+  - id: grpoperf-qwen3-235b-onpolicy-4node
+    aliases: ["Q235-ON"]
+    title: "Q235-ON: Qwen3-235B-A22B on-policy, 32 GPUs, Megatron native PP4 x EP8 x DP8 + colocated ATOM TP8 x 4"
+    nodes: 4
+    needs: [rdma]
+    compile_cache_key: grpoperf Qwen3-235B-A22B bf16
+    requires:
+      - models/Qwen3-235B-A22B
+      - data/omi2_train_1M/train.parquet
+      - data/omi2_train_1M/val.parquet
+    env:
+      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      WEIGHT_SYNC_BACKEND: auto
+      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      PYTORCH_ALLOC_CONF: ""
+      PYTORCH_CUDA_ALLOC_CONF: ""
+    smoke:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_4node.yaml
+      overrides: &colocated4
+        - cluster.num_nodes=4
+        - cluster.ray_address=auto
+        - controller.ray.actor.num_workers=32
+        - controller.ray.actor.process_on_nodes=[8,8,8,8]
+        - val_steps=0
+        - checkpointing.save_steps=100000
+        - logger.wandb_enabled=false
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_4node.yaml
+      overrides: *colocated4
