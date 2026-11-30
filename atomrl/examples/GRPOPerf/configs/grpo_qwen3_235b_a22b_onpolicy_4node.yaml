@@ -83,6 +83,9 @@ policy:
       moe_router_load_balancing_type: none
       moe_router_dtype: fp64
       freeze_moe_router: true
+      # Top-k in index order, as in the gradient pass (no-grad forwards are otherwise
+      # nondeterministic on ROCm).
+      moe_router_sorted_topk: true
       log_probs_chunk_size: 1024
       enable_dynamic_batch: true
       max_tokens_per_gpu: 16384
