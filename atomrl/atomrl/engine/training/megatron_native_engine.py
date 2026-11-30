@@ -925,7 +925,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if self._overlap_param_gather and not self._overlap_grad_reduce:
             self._overlap_grad_reduce = True
         ddp_cfg = DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True,
+            grad_reduce_in_fp32=bool(ec.get("grad_reduce_in_fp32", True)),
             overlap_grad_reduce=self._overlap_grad_reduce,
             overlap_param_gather=self._overlap_param_gather,
             use_distributed_optimizer=True,

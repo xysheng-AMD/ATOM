@@ -201,6 +201,9 @@ class MegatronConfig:
     use_distributed_optimizer: bool = True
     # MILES numerical-alignment knobs for BF16 training.
     grad_reduce_in_fp32: bool = True
+    # Hold the actor's reference weights in pinned host memory instead of on the GPU
+    # (controller.ray.ref_in_actor), swapped in for each reference forward.
+    reference_weights_on_cpu: bool = False
     attention_softmax_in_fp32: bool = True
     # Activation recomputation (gradient checkpointing) for long sequences.
     recompute_granularity: str | None = None  # None | "full" | "selective"

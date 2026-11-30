@@ -581,13 +581,27 @@ class MegatronBaseEngine(BaseEngine):
 
     # ---- frozen reference policy held by the actor ----
     def snapshot_reference_weights(self) -> None:
-        """Keep this rank's current weights, on the GPU, as the reference policy.
+        """Keep this rank's current weights as the reference policy: on the GPU,
+        or with ``reference_weights_on_cpu`` in pinned host memory, which gives
+        their size back to a colocated rollout for a host round trip on each
+        reference forward.
 
         Taken before the first update (and before a checkpoint resume), so the
         reference is the initial model."""
+        on_cpu = bool(
+            (getattr(self, "engine_config", None) or {}).get("reference_weights_on_cpu")
+        )
+        pin = on_cpu and torch.cuda.is_available()
+
+        def keep(p: torch.Tensor) -> torch.Tensor:
+            if not on_cpu:
+                return p.detach().clone()
+            host = torch.empty(p.shape, dtype=p.dtype, device="cpu", pin_memory=pin)
+            return host.copy_(p.detach())
+
         with torch.no_grad():
             self._reference_weights = {
-                name: p.detach().clone() for name, p in self.module.named_parameters()
+                name: keep(p) for name, p in self.module.named_parameters()
             }
 
     @contextmanager

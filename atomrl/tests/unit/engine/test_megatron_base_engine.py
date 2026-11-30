@@ -364,6 +364,29 @@ def test_reference_weights_swap_in_and_back_bit_for_bit() -> None:
             assert torch.equal(v, initial[k])
 
 
+def test_reference_weights_on_the_host_swap_in_and_back_bit_for_bit() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"reference_weights_on_cpu": True}
+    engine.module = torch.nn.Linear(4, 3)
+    initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
+    engine.snapshot_reference_weights()
+    held = list(engine._reference_weights.values())
+    assert all(t.device.type == "cpu" for t in held)
+    assert not {t.data_ptr() for t in held} & {
+        p.data_ptr() for p in engine.module.parameters()
+    }
+    with torch.no_grad():
+        for p in engine.module.parameters():
+            p.add_(torch.randn_like(p))
+    trained = {k: v.clone() for k, v in engine.module.state_dict().items()}
+
+    with engine.reference_weights():
+        for k, v in engine.module.state_dict().items():
+            assert torch.equal(v, initial[k])
+    for k, v in engine.module.state_dict().items():
+        assert torch.equal(v, trained[k])
+
+
 def test_reference_forward_needs_a_snapshot() -> None:
     engine = object.__new__(MegatronBaseEngine)
     engine.module = torch.nn.Linear(2, 2)
