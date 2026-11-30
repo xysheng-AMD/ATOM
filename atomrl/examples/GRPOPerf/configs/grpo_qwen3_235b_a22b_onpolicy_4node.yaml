@@ -99,7 +99,7 @@ policy:
       tensor_parallel_size: 8
       expert_parallel_size: 1
       kv_cache_dtype: bf16
-      gpu_memory_utilization: 0.35
+      gpu_memory_utilization: 0.85
       enable_prefix_caching: false
       engine_kwargs:
         enforce_eager: false
@@ -108,7 +108,7 @@ policy:
     vllm_cfg:
       transport: ray_http
       ray_http_start_server: false
-      gpu_memory_utilization: 0.35
+      gpu_memory_utilization: 0.85
       max_model_len: 8192
       dtype: bfloat16
       enforce_eager: false

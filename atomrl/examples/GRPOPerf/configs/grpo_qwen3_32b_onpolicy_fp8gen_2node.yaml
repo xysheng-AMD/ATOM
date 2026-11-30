@@ -22,6 +22,8 @@
 # Training: megatron_native TP=2 with sequence parallel, DP=8. NeMo-RL's layout is
 # TP2 x PP4 ([2,1,1,4]); MI355X's memory holds the model without pipelining.
 # Rollout: ATOM BF16, TP=2 x 8 replicas (NeMo-RL's [2,1]), asleep while training.
+# ATOM's memory fraction bounds the whole GPU, the trainer's resident state (about
+# 138 GB here: weights, gradients, optimizer shard, reference weights) included.
 
 cluster:
   num_nodes: 2
@@ -79,7 +81,7 @@ policy:
       transport: ray_http
       tensor_parallel_size: 2
       kv_cache_dtype: bf16
-      gpu_memory_utilization: 0.45
+      gpu_memory_utilization: 0.80
       enable_prefix_caching: false
       online_quant_config:
         global_quant_config: per_block_fp8
@@ -91,7 +93,7 @@ policy:
     vllm_cfg:
       transport: ray_http
       ray_http_start_server: false
-      gpu_memory_utilization: 0.45
+      gpu_memory_utilization: 0.80
       max_model_len: 4096
       dtype: bfloat16
       enforce_eager: false
