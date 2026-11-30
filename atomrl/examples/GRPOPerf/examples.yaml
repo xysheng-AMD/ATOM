@@ -523,3 +523,26 @@ examples:
     full:
       config: configs/grpo_qwen3_32b_1stepoff_mxfp8gen_4node.yaml
       overrides: *split4
+
+  - id: grpoperf-qwen3-8b-onpolicy-mxfp8edge
+    aliases: ["F4-MXEDGE"]
+    title: "F4-MXEDGE: F4 with MXFP8 generation, layers 0-1 and 29-35 in BF16"
+    nodes: 1
+    needs: []
+    command: bash {examples}/DAPO/run_dapo.sh
+    compile_cache_key: grpoperf Qwen3-8B mxfp8
+    requires: *qwen3_8b
+    env:
+      MODE: atombf16
+      MODEL_PATH: "{data_root}/models/Qwen3-8B"
+      PYTORCH_ALLOC_CONF: ""
+      PYTORCH_CUDA_ALLOC_CONF: ""
+    smoke:
+      config: configs/grpo_qwen3_8b_onpolicy_mxfp8edge_1node.yaml
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_8b_onpolicy_mxfp8edge_1node.yaml
