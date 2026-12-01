@@ -344,7 +344,7 @@ examples:
   # ---- Qwen3-32B: two nodes on-policy, four nodes 1-step off ----
   - id: grpoperf-qwen3-32b-onpolicy-2node
     aliases: ["Q32-ON"]
-    title: "Q32-ON: Qwen3-32B on-policy, 16 GPUs, Megatron native TP2 x DP8 + colocated ATOM TP2 x 8"
+    title: "Q32-ON: Qwen3-32B on-policy, 16 GPUs, Megatron native TP1 x DP16 + colocated ATOM TP1 x 16"
     needs: [rdma]
     compile_cache_key: grpoperf Qwen3-32B bf16
     requires: &qwen3_32b
@@ -394,7 +394,7 @@ examples:
 
   - id: grpoperf-qwen3-32b-1stepoff-4node
     aliases: ["Q32-OFF"]
-    title: "Q32-OFF: Qwen3-32B 1-step off, Megatron native TP2 x DP8 on two nodes, ATOM TP1 x 16 on the other two"
+    title: "Q32-OFF: Qwen3-32B 1-step off, Megatron native TP1 x DP16 on two nodes, ATOM TP1 x 16 on the other two"
     nodes: 4
     compile_cache_key: grpoperf Qwen3-32B bf16
     requires: *qwen3_32b

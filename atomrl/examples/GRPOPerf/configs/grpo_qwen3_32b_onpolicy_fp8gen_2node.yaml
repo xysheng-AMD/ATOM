@@ -19,12 +19,10 @@
 #   prompt + response <= 4096, T=1.0, top_p=1.0, Adam lr 3e-7 (2 warmup steps
 #   from 3e-8), wd 0.01, betas (0.9, 0.999), clip 1.0, symmetric PPO clip 0.2,
 #   force_on_policy_ratio, no rollout IS correction, every GPU shared.
-# Training: megatron_native TP=4 with sequence parallel, DP=4. NeMo-RL's layout is
-# TP2 x PP4 ([2,1,1,4]). At TP2 the trainer keeps about 156 GB a GPU resident
-# (weights, FP32 gradients, optimizer shard, reference weights) and more in its
-# fragmented cache, which left no room to wake the colocated ATOM; TP4 halves it.
-# Rollout: ATOM BF16, TP=2 x 8 replicas (NeMo-RL's [2,1]), asleep while training.
-# ATOM's memory fraction bounds the whole GPU, the trainer's resident state included.
+# Training: megatron_native TP=1, DP=16, every layer recomputed, the reference
+# weights in host memory and the gradient buffers released while ATOM runs.
+# NeMo-RL's layout is TP2 x PP4 ([2,1,1,4]); TP collectives are slow on MI355X.
+# Rollout: ATOM BF16, TP=1 x 16 replicas (CUDA IPC sync), asleep while training.
 
 cluster:
   num_nodes: 2
@@ -69,10 +67,23 @@ policy:
     optimizer_dtype: bf16
     megatron_cfg:
       use_distributed_optimizer: true
-      tensor_model_parallel_size: 4
+      tensor_model_parallel_size: 1
       pipeline_model_parallel_size: 1
       context_parallel_size: 1
-      sequence_parallel: true
+      sequence_parallel: false
+      # TP1: on MI355X a TP group's collectives each ride the one xGMI link between
+      # two GPUs, 35-50% of the training and reference time at TP2 / TP4. The
+      # memory comes from recomputing every layer and holding the reference
+      # weights in pinned host memory.
+      recompute_granularity: full
+      recompute_method: uniform
+      recompute_num_layers: 1
+      reference_weights_on_cpu: true
+      # NeMo-RL's Megatron defaults: fused RoPE and fused SwiGLU.
+      apply_rope_fusion: true
+      bias_activation_fusion: true
+      # Colocated: the gradient buffers (131 GB a GPU at TP1) go back between updates.
+      release_grads_between_updates: true
       log_probs_chunk_size: 1024
       enable_dynamic_batch: true
       # 16384 tokens a micro-batch run out of memory in the backward at TP2 without
@@ -82,9 +93,9 @@ policy:
   generation:
     atom_cfg:
       transport: ray_http
-      tensor_parallel_size: 2
+      tensor_parallel_size: 1
       kv_cache_dtype: bf16
-      gpu_memory_utilization: 0.65
+      gpu_memory_utilization: 0.80
       enable_prefix_caching: false
       online_quant_config:
         global_quant_config: per_block_fp8
@@ -96,7 +107,7 @@ policy:
     vllm_cfg:
       transport: ray_http
       ray_http_start_server: false
-      gpu_memory_utilization: 0.65
+      gpu_memory_utilization: 0.80
       max_model_len: 4096
       dtype: bfloat16
       enforce_eager: false

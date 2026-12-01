@@ -22,7 +22,8 @@
 #   prompt + response <= 4096, T=1.0, top_p=1.0, Adam lr 3e-7 (2 warmup steps
 #   from 3e-8), wd 0.01, betas (0.9, 0.999), clip 1.0, symmetric PPO clip 0.2,
 #   force_on_policy_ratio.
-# Training: megatron_native TP=2 with sequence parallel, DP=8 (NeMo-RL's [2,1,1,1]).
+# Training: megatron_native TP=1, DP=16, every layer recomputed, the reference
+# weights in host memory (NeMo-RL's layout is [2,1,1,1]; TP collectives are slow on MI355X).
 # Rollout: ATOM BF16, TP=1 x 16 replicas (NeMo-RL's [1,1]).
 
 cluster:
@@ -82,10 +83,21 @@ policy:
     optimizer_dtype: bf16
     megatron_cfg:
       use_distributed_optimizer: true
-      tensor_model_parallel_size: 2
+      tensor_model_parallel_size: 1
       pipeline_model_parallel_size: 1
       context_parallel_size: 1
-      sequence_parallel: true
+      sequence_parallel: false
+      # TP1: on MI355X a TP group's collectives each ride the one xGMI link between
+      # two GPUs, 35-50% of the training and reference time at TP2 / TP4. The
+      # memory comes from recomputing every layer and holding the reference
+      # weights in pinned host memory.
+      recompute_granularity: full
+      recompute_method: uniform
+      recompute_num_layers: 1
+      reference_weights_on_cpu: true
+      # NeMo-RL's Megatron defaults: fused RoPE and fused SwiGLU.
+      apply_rope_fusion: true
+      bias_activation_fusion: true
       log_probs_chunk_size: 1024
       enable_dynamic_batch: true
       # 16384 tokens a micro-batch run out of memory in the backward at TP2 without
