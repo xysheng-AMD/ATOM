@@ -18,7 +18,7 @@
 #   prompt + response <= 4096, T=1.0, top_p=1.0, Adam lr 3e-7 (2 warmup steps
 #   from 3e-8), wd 0.01, betas (0.9, 0.999), clip 1.0, symmetric PPO clip 0.2,
 #   force_on_policy_ratio.
-# Training: megatron_native TP=1, DP=16, every layer recomputed, the reference
+# Training: megatron_native TP=1, DP=16, BF16 gradient reduction, 16 of 64 layers recomputed, the reference
 # weights in host memory (NeMo-RL's layout is [2,1,1,1]; TP collectives are slow on MI355X).
 # Rollout: ATOM BF16, TP=1 x 16 replicas (NeMo-RL's [1,1]).
 
@@ -85,11 +85,13 @@ policy:
       sequence_parallel: false
       # TP1: on MI355X a TP group's collectives each ride the one xGMI link between
       # two GPUs, 35-50% of the training and reference time at TP2 / TP4. The
-      # memory comes from recomputing every layer and holding the reference
-      # weights in pinned host memory.
+      # memory comes from NeMo-RL's BF16 gradient reduction (its v0.8 Megatron
+      # default; the optimizer stays FP32), recomputing 16 of the 64 layers and
+      # holding the reference weights in pinned host memory: 257 GB at peak.
+      grad_reduce_in_fp32: false
       recompute_granularity: full
-      recompute_method: uniform
-      recompute_num_layers: 1
+      recompute_method: block
+      recompute_num_layers: 16
       reference_weights_on_cpu: true
       # NeMo-RL's Megatron defaults: fused RoPE and fused SwiGLU.
       apply_rope_fusion: true
