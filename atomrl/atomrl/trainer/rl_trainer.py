@@ -1065,24 +1065,30 @@ class RLTrainer:
         """Can every actor find an IPC peer sitting on its own GPU?
 
         The sender addresses ``replica rank//TP, tp-rank rank%TP``
-        (``actor_worker.update_weights_ipc_send``), so what matters is whether
-        the rollout side publishes a socket per TP worker:
+        (``actor_worker.update_weights_ipc_send``), so what matters is how the
+        rollout side maps its sockets to TP workers:
 
         * vLLM's ``vLLMColocateWorkerExtension._get_zmq_handle`` keys on
           ``self.local_rank``, so a TP=N replica exposes N endpoints and any
           ``replicas * TP == actors`` layout pairs up one-to-one.
         * ATOM's ``ATOMRayServer._get_zmq_handle`` is hardcoded to ``rank-0``,
-          i.e. one endpoint per replica whatever TP is, so only TP=1 works
-          there. That single-backend limitation used to gate both engines,
-          which silently sent every TP>1 vLLM run down the safetensors path --
-          54.8 GB through /dev/shm per step on the 4-layer DSv4 slice.
+          i.e. one endpoint per replica whatever TP is, and the server copies
+          every bucket to each GPU of its replica itself. So the actor on the
+          replica's first GPU sends and the others send nothing
+          (``actor_worker.update_weights_ipc_send``), and the same
+          ``replicas * TP == actors`` layout pairs up.
+
+        Treating ATOM as TP=1-only used to send a colocated Qwen3-32B with ATOM
+        TP2 down the safetensors path; the single-backend limitation before
+        that did the same to every TP>1 vLLM run -- 54.8 GB through /dev/shm
+        per step on the 4-layer DSv4 slice.
         """
         workers = int(self._actor_wg.num_workers)
         replicas = int(getattr(mgr, "num_replicas", 0) or 0)
         if replicas == workers:
             return True
         tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
-        return bool(getattr(self, "_ray_use_vllm", False)) and replicas * tp == workers
+        return replicas * tp == workers
 
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.

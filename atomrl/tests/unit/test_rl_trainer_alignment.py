@@ -598,6 +598,24 @@ def test_ipc_sync_frees_actor_cache_before_waking_the_rollout(use_atom) -> None:
     assert calls == ["free", ("wake", ("weights",)), "send"]
 
 
+@pytest.mark.parametrize("use_vllm", [False, True], ids=["atom", "vllm"])
+def test_ipc_pairs_a_tp2_rollout_with_twice_as_many_actors(use_vllm) -> None:
+    # A colocated Qwen3-32B with ATOM TP2 (8 replicas, 16 TP1 actors) went down
+    # the safetensors fallback: the gate treated ATOM as TP=1-only, though the
+    # ATOM server fans each bucket out to its replica's GPUs itself.
+    def gate(replicas, tp, workers):
+        stub = SimpleNamespace(
+            _actor_wg=SimpleNamespace(num_workers=workers), _ray_use_vllm=use_vllm
+        )
+        mgr = SimpleNamespace(num_replicas=replicas, tensor_parallel_size=tp)
+        return RLTrainer._ipc_endpoints_match_actors(stub, mgr)
+
+    assert gate(8, 2, 16)
+    assert gate(16, 1, 16)
+    assert not gate(4, 2, 16)
+    assert not gate(8, 4, 16)
+
+
 def test_ipc_sync_refuses_fp8_quantize_on_the_safetensors_fallback() -> None:
     """The fallback exports BF16 through disk and cannot honour fp8_quantize.
 

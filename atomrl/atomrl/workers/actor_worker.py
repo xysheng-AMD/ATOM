@@ -1640,7 +1640,9 @@ class AtomActorWorker(BaseWorker):
         -- the same order VLLMReplicaManager used to build the engine's
         ``CUDA_VISIBLE_DEVICES``, so each actor talks to the worker sitting on
         its own GPU. Every worker receives the full tensors; vLLM's weight
-        loaders take their own slice.
+        loaders take their own slice. An ATOM replica has only the rank-0 socket
+        and copies each bucket to its other GPUs, so there only local rank 0
+        sends.
 
         Returns a dict of sync-only timing and peak-memory metrics. The trainer
         aggregates the max across ranks.
@@ -1660,6 +1662,20 @@ class AtomActorWorker(BaseWorker):
         )
 
         job_id = ray.get_runtime_context().get_job_id()
+        is_atom = (
+            str(
+                get_nested_config(
+                    self.config,
+                    "policy",
+                    "generation_backend",
+                    default="",
+                )
+                or ""
+            )
+            == "atom"
+        )
+        # Each backend sizes its replicas from its own section; an ATOM run's
+        # vllm_cfg keeps the default TP of 1.
         rollout_tp = max(
             1,
             int(
@@ -1667,7 +1683,7 @@ class AtomActorWorker(BaseWorker):
                     self.config,
                     "policy",
                     "generation",
-                    "vllm_cfg",
+                    "atom_cfg" if is_atom else "vllm_cfg",
                     "tensor_parallel_size",
                     default=1,
                 )
@@ -1696,18 +1712,6 @@ class AtomActorWorker(BaseWorker):
             alloc0 = float(torch.cuda.memory_allocated())
             torch.cuda.reset_peak_memory_stats()
 
-        is_atom = (
-            str(
-                get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation_backend",
-                    default="",
-                )
-                or ""
-            )
-            == "atom"
-        )
         # Expert stacks load as one copy per stack instead of vLLM's per-expert
         # loader; only vLLM's receiver understands the stacked names.
         stack_experts = (
@@ -1716,6 +1720,23 @@ class AtomActorWorker(BaseWorker):
         )
         params, _ = self._engine.get_per_tensor_param(stack_experts=stack_experts)
         gather_s = 0.0
+
+        if is_atom and local_rank != 0:
+            # ATOM listens on its replica's rank-0 socket only and copies each
+            # bucket to the replica's other GPUs itself. The export still has to
+            # be drained: its gathers are collectives the sending rank waits on.
+            t0 = time.perf_counter()
+            for _name, param in params:
+                if isinstance(param, DTensor):
+                    param.full_tensor()
+            gather_s = time.perf_counter() - t0
+            return {
+                "gather_s": gather_s,
+                "send_s": 0.0,
+                "total_s": gather_s,
+                "peak_alloc_gb": 0.0,
+                "peak_extra_gb": 0.0,
+            }
 
         def _gen():
             nonlocal gather_s
