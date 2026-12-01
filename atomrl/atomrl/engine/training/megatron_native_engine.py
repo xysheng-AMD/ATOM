@@ -651,6 +651,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
             recompute_kwargs["recompute_num_layers"] = int(
                 ec.get("recompute_num_layers") or 1
             )
+        # Fused kernels for the same arithmetic, as NeMo-RL's Megatron defaults set
+        # them: TE's fused RoPE and Megatron's fused SwiGLU. Off unless asked, so a
+        # run that does not set them builds the config it did before.
+        fusion_kwargs: dict = {
+            key: True
+            for key in ("apply_rope_fusion", "bias_activation_fusion")
+            if ec.get(key)
+        }
         # Uneven pipeline stages, as Megatron splits them: the first and last
         # stage's layer counts, the layers between shared evenly. The layer
         # offsets weights are named by come from Megatron (`_pp_layer_offset`).
@@ -718,6 +726,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 # the default allgather dispatcher under variable_seq_lengths.)
                 variable_seq_lengths=(pp > 1),
                 **pp_stage_kwargs,
+                **fusion_kwargs,
                 **moe_dispatcher_kwargs(
                     ec,
                     tp=tp,

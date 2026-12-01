@@ -268,6 +268,10 @@ class MegatronConfig:
     # Hold the actor's reference weights in pinned host memory instead of on the GPU
     # (controller.ray.ref_in_actor), swapped in for each reference forward.
     reference_weights_on_cpu: bool = False
+    # Megatron fused RoPE / fused SwiGLU (TransformerConfig.apply_rope_fusion,
+    # bias_activation_fusion); NeMo-RL turns both on.
+    apply_rope_fusion: bool = False
+    bias_activation_fusion: bool = False
     attention_softmax_in_fp32: bool = True
     # Activation recomputation (gradient checkpointing) for long sequences.
     recompute_granularity: str | None = None  # None | "full" | "selective"
