@@ -84,6 +84,32 @@ def _te_attention_backend(ec) -> str | None:
     return None if name == "auto" else name
 
 
+def _tune_triton_rmsnorm_per_width() -> None:
+    """Have TE's Triton RMSNorm autotune once per hidden size, not per row count.
+
+    ``NVTE_USE_RMSNORM_TRITON=1`` swaps ROCm TE's general RMSNorm kernel, which has
+    no tuned variant for Qwen3-32B's hidden 5120 (0.88 ms per 8192 x 5120 backward
+    on MI355X), for Triton's (0.05 ms). TE keys that autotune on (n_rows, n_cols),
+    and dynamic micro batches give nearly every call a new n_rows: each one re-ran
+    the whole config sweep, and the 32B reference forward took twice as long. The
+    kernels loop over the rows, so the row width picks the config.
+    """
+    if os.environ.get("NVTE_USE_RMSNORM_TRITON", "0") != "1":
+        return
+    try:
+        from transformer_engine.pytorch.triton_kernels import rmsnorm
+    except ImportError:
+        return
+    for name in (
+        "_rmsnorm_fwd_triton",
+        "_rmsnorm_bwd_triton",
+        "_rmsnorm_bwd_dg_reduce_triton",
+    ):
+        tuner = getattr(rmsnorm, name, None)
+        if tuner is not None and hasattr(tuner, "keys"):
+            tuner.keys = ["n_cols"]
+
+
 def _freeze_moe_router(module: torch.nn.Module) -> None:
     """Keep every MoE router at its initial weights (NeMo-RL's GRPO default).
 
@@ -668,6 +694,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             if self._r3_enabled:
                 moe_kwargs["moe_enable_routing_replay"] = True
 
+        _tune_triton_rmsnorm_per_width()
         attn_kwargs: dict = {}
         te_backend = _te_attention_backend(ec)
         if te_backend:
