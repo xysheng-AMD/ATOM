@@ -579,6 +579,41 @@ class MegatronBaseEngine(BaseEngine):
             _, ent = self._logprob_entropy_nograd(logits.detach(), targets, True)
         return ent.view(1, -1)
 
+    # ---- gradient buffers released between updates ----
+    def _grad_buffer_tensors(self) -> list:
+        ddp = getattr(self, "_ddp", None)
+        bufs = list(getattr(ddp, "buffers", None) or []) + list(
+            getattr(ddp, "expert_parallel_buffers", None) or []
+        )
+        return [b.grad_data for b in bufs if getattr(b, "grad_data", None) is not None]
+
+    def release_grad_buffers(self) -> None:
+        """Give the DDP gradient buffers' memory back between updates
+        (``release_grads_between_updates``), for a colocated rollout to use.
+
+        Nothing reads them between an optimizer step and the next update's
+        ``zero_grad_buffer``; ``main_grad`` and the buckets are views of the
+        same storage, which ``restore_grad_buffers`` sizes back."""
+        if not (getattr(self, "engine_config", None) or {}).get(
+            "release_grads_between_updates"
+        ) or getattr(self, "_released_grad_nbytes", None):
+            return
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        grads = self._grad_buffer_tensors()
+        self._released_grad_nbytes = [g.untyped_storage().nbytes() for g in grads]
+        for g in grads:
+            g.untyped_storage().resize_(0)
+
+    def restore_grad_buffers(self) -> None:
+        nbytes = getattr(self, "_released_grad_nbytes", None)
+        if not nbytes:
+            return
+        for g, n in zip(self._grad_buffer_tensors(), nbytes):
+            g.untyped_storage().resize_(n)
+            g.zero_()
+        self._released_grad_nbytes = None
+
     # ---- frozen reference policy held by the actor ----
     def snapshot_reference_weights(self) -> None:
         """Keep this rank's current weights as the reference policy: on the GPU,

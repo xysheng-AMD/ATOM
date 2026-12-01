@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 
 import pytest
+
 import torch
 
 try:
@@ -385,6 +386,36 @@ def test_reference_weights_on_the_host_swap_in_and_back_bit_for_bit() -> None:
             assert torch.equal(v, initial[k])
     for k, v in engine.module.state_dict().items():
         assert torch.equal(v, trained[k])
+
+
+def _engine_with_grad_buffers(release: bool):
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"release_grads_between_updates": release}
+    grad_data = torch.arange(12, dtype=torch.float32)
+    buf = SimpleNamespace(grad_data=grad_data)
+    engine._ddp = SimpleNamespace(buffers=[buf], expert_parallel_buffers=[])
+    main_grad = grad_data[4:10].view(2, 3)  # a parameter's view, as DDP hands it out
+    return engine, grad_data, main_grad
+
+
+def test_grad_buffers_are_released_and_restored_zeroed_under_their_views() -> None:
+    engine, grad_data, main_grad = _engine_with_grad_buffers(release=True)
+    engine.release_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 0
+    engine.release_grad_buffers()  # idempotent
+    engine.restore_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 12 * 4
+    assert torch.equal(grad_data, torch.zeros(12))
+    main_grad.add_(1.0)  # the view writes the restored storage
+    assert float(grad_data[4:10].sum()) == 6.0
+    assert float(grad_data.sum()) == 6.0
+
+
+def test_grad_buffers_stay_without_the_option() -> None:
+    engine, grad_data, _ = _engine_with_grad_buffers(release=False)
+    engine.release_grad_buffers()
+    engine.restore_grad_buffers()
+    assert torch.equal(grad_data, torch.arange(12, dtype=torch.float32))
 
 
 def test_reference_forward_needs_a_snapshot() -> None:

@@ -268,6 +268,9 @@ class MegatronConfig:
     # Hold the actor's reference weights in pinned host memory instead of on the GPU
     # (controller.ray.ref_in_actor), swapped in for each reference forward.
     reference_weights_on_cpu: bool = False
+    # Free the DDP gradient buffers between updates (restored, zeroed, at the next one),
+    # so a colocated rollout can use their memory.
+    release_grads_between_updates: bool = False
     # Megatron fused RoPE / fused SwiGLU (TransformerConfig.apply_rope_fusion,
     # bias_activation_fusion); NeMo-RL turns both on.
     apply_rope_fusion: bool = False

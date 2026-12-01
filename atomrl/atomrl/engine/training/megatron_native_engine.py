@@ -989,6 +989,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             **opt_kwargs,
         )
         self.optimizer = get_megatron_optimizer(opt_cfg, model_chunks=[self._ddp])
+        # Before a colocated rollout sizes its KV cache from what is left free.
+        self.release_grad_buffers()
 
         warmup = int(oc.get("lr_warmup_steps", 10))
         base_lr = float(oc.get("lr", 1e-6))
@@ -2285,6 +2287,13 @@ class MegatronNativeEngine(MegatronBaseEngine):
             )
 
     def engine_update_policy(self, batch):
+        self.restore_grad_buffers()
+        try:
+            return self._update_policy(batch)
+        finally:
+            self.release_grad_buffers()
+
+    def _update_policy(self, batch):
         if self._spec.pre_forward_check is not None:
             self._spec.pre_forward_check(self)
         if self._caps.requires_pipeline_forward:
