@@ -274,6 +274,9 @@ class MegatronConfig:
     # Elements per DDP gradient bucket; None puts every gradient in one bucket,
     # whose single reduce-scatter can be tens of GB.
     ddp_bucket_size: int | None = None
+    # Reduce-scatter each bucket from the last backward (NeMo-RL's default);
+    # without it Megatron ignores ddp_bucket_size and keeps one bucket.
+    overlap_grad_reduce: bool = False
     # Megatron fused RoPE / fused SwiGLU (TransformerConfig.apply_rope_fusion,
     # bias_activation_fusion); NeMo-RL turns both on.
     apply_rope_fusion: bool = False

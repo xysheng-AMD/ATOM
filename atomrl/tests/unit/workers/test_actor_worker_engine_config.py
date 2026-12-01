@@ -656,6 +656,7 @@ def test_megatron_native_memory_and_fusion_options_reach_engine_config() -> None
         "apply_rope_fusion": True,
         "bias_activation_fusion": True,
         "ddp_bucket_size": 40_000_000,
+        "overlap_grad_reduce": True,
     }
 
     engine_config = worker._build_engine_config(

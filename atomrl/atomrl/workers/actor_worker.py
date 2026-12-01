@@ -470,6 +470,7 @@ class AtomActorWorker(BaseWorker):
                     "release_grads_between_updates", False
                 ),
                 "ddp_bucket_size": meg_cfg.get("ddp_bucket_size"),
+                "overlap_grad_reduce": meg_cfg.get("overlap_grad_reduce", False),
                 "apply_rope_fusion": meg_cfg.get("apply_rope_fusion", False),
                 "bias_activation_fusion": meg_cfg.get("bias_activation_fusion", False),
                 "attention_softmax_in_fp32": meg_cfg.get(

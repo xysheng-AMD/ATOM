@@ -795,7 +795,9 @@ class MegatronBaseEngine(BaseEngine):
             # ---- dynamic-batch packing: concat rows into varlen forwards ----
             budget = self._max_tokens_per_gpu if self._max_tokens_per_gpu > 0 else 21504
             lengths = [L for (_, _, L) in rows]
-            for bin_rows in self._build_bins(lengths, budget):
+            bins = list(self._build_bins(lengths, budget))
+            for b, bin_rows in enumerate(bins):
+                last = b == len(bins) - 1
                 ids_list = [
                     seqs[rows[j][0], rows[j][1] : rows[j][1] + rows[j][2]].to("cuda")
                     for j in bin_rows
@@ -834,11 +836,16 @@ class MegatronBaseEngine(BaseEngine):
                         continue
                     bin_loss = loss if bin_loss is None else bin_loss + loss
                     _accum(stats)
+                if bin_loss is None and last and self._overlaps_grad_reduce():
+                    # The last backward issues the reduce-scatter, so it must run.
+                    bin_loss = logits_packed.sum() * 0.0
                 if bin_loss is not None:
-                    bin_loss.backward()
+                    with self._grad_sync(last):
+                        bin_loss.backward()
         else:
             # ---- per-sequence forward (original path) ----
-            for r, start, L in rows:
+            for i, (r, start, L) in enumerate(rows):
+                last = i == len(rows) - 1
                 ids = seqs[r, start : start + L].to("cuda")
                 logits = (
                     self._forward_logits(ids, model=self._ddp) / temperature
@@ -866,9 +873,13 @@ class MegatronBaseEngine(BaseEngine):
                     in_loss_is=meta.get("in_loss_rollout_is"),
                 )
                 if loss is None:
-                    continue
-                loss.backward()
-                _accum(stats)
+                    if not (last and self._overlaps_grad_reduce()):
+                        continue
+                    loss, stats = logits.sum() * 0.0, None
+                with self._grad_sync(last):
+                    loss.backward()
+                if stats is not None:
+                    _accum(stats)
 
         grad_norm = self._optimizer_step()
         lr = self._sched_step()
@@ -895,6 +906,11 @@ class MegatronBaseEngine(BaseEngine):
         Uses global token-mean normalization with cross-DP all-reduce,
         matching the FSDP2 path's ``sft_loss()`` behavior.
         """
+        if self._overlaps_grad_reduce():
+            raise NotImplementedError(
+                "overlap_grad_reduce is not wired into the SFT update: its rows can "
+                "skip the backward that would issue the reduce-scatter"
+            )
         meta = dict(batch.meta)
         t = batch.tensors
         seqs = t["input_ids"]
@@ -1004,6 +1020,21 @@ class MegatronBaseEngine(BaseEngine):
             ),
             flush=True,
         )
+
+    def _overlaps_grad_reduce(self) -> bool:
+        return bool(getattr(self, "_overlap_grad_reduce", False))
+
+    def _grad_sync(self, last: bool):
+        """Hold DDP's gradient reduce-scatter back to the update's last backward.
+
+        Under ``overlap_grad_reduce`` DDP starts a bucket's reduce-scatter from a
+        backward hook once the bucket's gradients are in, so every backward but
+        the last runs in ``no_sync`` and the gradients accumulate locally first --
+        what Megatron's schedules do through ``config.no_sync_func``.
+        """
+        if last or not self._overlaps_grad_reduce():
+            return nullcontext()
+        return self._ddp.no_sync()
 
     def _optimizer_step(self) -> float:
         """Reduce grads across DP (+reduce-scatter for the distributed optimizer),

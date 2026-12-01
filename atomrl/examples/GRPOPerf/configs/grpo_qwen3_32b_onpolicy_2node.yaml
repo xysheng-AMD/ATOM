@@ -76,9 +76,10 @@ policy:
       # default; the optimizer stays FP32), recomputing 16 of the 64 layers and
       # holding the reference weights in pinned host memory: 257 GB at peak.
       grad_reduce_in_fp32: false
-      # NeMo-RL's bucket (Megatron's default with overlap_grad_reduce). One bucket
-      # makes the DP reduce-scatter a single 65 GB collective, which hung RCCL after
-      # 5-8 steps in five of five 10-step runs.
+      # NeMo-RL's DDP: overlap_grad_reduce with 40M-element buckets. Without the
+      # overlap Megatron keeps one bucket, and the DP reduce-scatter is a single
+      # 65 GB collective that hung RCCL after 5-8 steps in seven of seven runs.
+      overlap_grad_reduce: true
       ddp_bucket_size: 40000000
       recompute_granularity: full
       recompute_method: block
