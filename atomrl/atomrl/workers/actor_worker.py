@@ -463,6 +463,14 @@ class AtomActorWorker(BaseWorker):
                     "use_distributed_optimizer", False
                 ),
                 "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", False),
+                "reference_weights_on_cpu": meg_cfg.get(
+                    "reference_weights_on_cpu", False
+                ),
+                "release_grads_between_updates": meg_cfg.get(
+                    "release_grads_between_updates", False
+                ),
+                "apply_rope_fusion": meg_cfg.get("apply_rope_fusion", False),
+                "bias_activation_fusion": meg_cfg.get("bias_activation_fusion", False),
                 "attention_softmax_in_fp32": meg_cfg.get(
                     "attention_softmax_in_fp32", False
                 ),
