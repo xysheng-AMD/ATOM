@@ -1168,14 +1168,28 @@ class AtomActorWorker(BaseWorker):
             raise RuntimeError("init_model() must be called before RDMA weight sync")
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        params, _ = self._engine.get_per_tensor_param()
-        params = _whole_tensors(params)
-        if self.rank != 0:
-            # Consume the conversion iterator on every rank: Megatron's TP/EP
-            # collectives and FSDP2's all-gathers run as it advances.
-            for _ in params:
-                pass
-            return {"writer": False}
+        # Only rank zero sends, so only it needs the whole model: an engine that
+        # streams it across PP stages (megatron_native) sends the stages there
+        # alone instead of to every rank.
+        self._engine.export_sink_rank = 0
+        try:
+            params, _ = self._engine.get_per_tensor_param()
+            params = _whole_tensors(params)
+            if self.rank != 0:
+                # Consume the conversion iterator on every rank: Megatron's TP/EP
+                # collectives and FSDP2's all-gathers run as it advances.
+                for _ in params:
+                    pass
+                return {"writer": False}
+            return self._broadcast_weights_rdma(
+                params, version, bucket_size_mb, fp8_quantize, integrity_check
+            )
+        finally:
+            self._engine.export_sink_rank = None
+
+    def _broadcast_weights_rdma(
+        self, params, version, bucket_size_mb, fp8_quantize, integrity_check
+    ) -> dict[str, Any]:
 
         group = getattr(self, "_rdma_weight_group", None)
         if group is None:

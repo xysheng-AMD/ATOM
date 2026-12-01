@@ -42,7 +42,7 @@ def test_packed_tensors_come_back_bit_for_bit():
         torch.randn(64, 64, generator=g).to(torch.bfloat16),
         torch.arange(6, dtype=torch.int64).view(2, 3) - 3,
     ]
-    (group, *_) = eng._pp_chunk_plan(METAS, chunk_bytes=128)
+    group, *_ = eng._pp_chunk_plan(METAS, chunk_bytes=128)
     flat = torch.empty(group[-1][1] + group[-1][2], dtype=torch.uint8)
     for i, off, n in group:
         flat[off : off + n].copy_(tensors[i].reshape(-1).view(torch.uint8))

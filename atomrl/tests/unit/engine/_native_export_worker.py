@@ -8,6 +8,7 @@ Not collected by pytest. Env:
 
 * ``NATIVE_TP`` / ``NATIVE_PP`` / ``NATIVE_EP`` / ``NATIVE_MOE`` (0/1)
 * ``ATOMRL_SYNC_PREFETCH_MB`` (0, 1024, or ``mixed``: 1024 on even ranks, 0 on odd)
+* ``NATIVE_SINK`` (1: only rank 0 consumes the export, as the RDMA sender)
 
 Prints ``NATIVE_EXPORT_OK`` on success.
 """
@@ -391,10 +392,14 @@ def main() -> None:
     dist.barrier()
 
     torch.cuda.reset_peak_memory_stats()
+    # NATIVE_SINK=1: an export only rank 0 consumes (the RDMA sender's).
+    sink = os.environ.get("NATIVE_SINK") == "1"
+    engine.export_sink_rank = 0 if sink else None
     if MOE:
         new = _to_cpu(engine._full_megatron_named_params_moe())
     else:
         new = _to_cpu(engine._full_megatron_named_params())
+    engine.export_sink_rank = None
     peak = torch.cuda.max_memory_allocated()
     dist.barrier()
 
@@ -403,6 +408,11 @@ def main() -> None:
     else:
         old = _to_cpu(_old_full_megatron_named_params(engine))
 
+    if sink and rank != 0:
+        # Only the sink holds the whole model; the others have their own stage.
+        names = {n for n, _ in old}
+        assert all(n in names for n, _ in new), f"[rank{rank}] unknown names"
+        new = old = []
     assert [n for n, _ in new] == [n for n, _ in old], (
         f"[rank{rank}] name/order mismatch:\n new={[n for n, _ in new][:8]}\n"
         f" old={[n for n, _ in old][:8]}"
@@ -411,7 +421,7 @@ def main() -> None:
         assert n1 == n2
         assert torch.equal(t1, t2), f"[rank{rank}] {n1} tensors differ"
 
-    if MOE and EP > 1:
+    if MOE and EP > 1 and not sink:
         dist.barrier()
         _assert_stacked(engine, new, rank)
 

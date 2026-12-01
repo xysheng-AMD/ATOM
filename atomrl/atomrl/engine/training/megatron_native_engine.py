@@ -1639,6 +1639,18 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # holds tens of thousands of expert tensors, each broadcast across nodes
         # a latency rather than a bandwidth (Qwen3-235B at PP2: 200 s a sync).
         chunk_bytes = self._agreed_pp_chunk_mb() << 20
+        sink = getattr(self, "export_sink_rank", None)
+        if sink is not None:
+            yield from self._stream_to_sink(
+                sink,
+                pp_group,
+                pp_rank,
+                gathered_meta,
+                chunk_bytes,
+                _own_next,
+                _prefetch,
+            )
+            return
         for src in range(pp):
             src_global = dist.get_global_rank(pp_group, src)
             if src != pp_rank:
@@ -1663,6 +1675,61 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         flat[off : off + n].copy_(t.reshape(-1).view(torch.uint8))
                 dist.broadcast(flat, src=src_global, group=pp_group)
                 yield from _pp_chunk_views(flat, metas, group)
+
+    @staticmethod
+    def _stream_to_sink(
+        sink, pp_group, pp_rank, gathered_meta, chunk_bytes, own_next, prefetch
+    ):
+        """``_full_named_params`` for an export only ``sink`` (a global rank)
+        consumes, such as the RDMA sender: the whole model reaches the sink and
+        nobody else. Each stage still gathers its own tensors in the same order
+        on every rank; the other stages' members of the sink's PP group send
+        them to it point-to-point, in chunks, and every other rank keeps its
+        stage to itself -- no copies of a stage cross nodes for ranks that
+        throw them away."""
+        pp = dist.get_world_size(pp_group)
+        members = [dist.get_global_rank(pp_group, i) for i in range(pp)]
+        carry = sink in members
+        sink_stage = members.index(sink) if carry else None
+        is_sink = dist.get_rank() == sink
+        for src in range(pp):
+            if src != pp_rank:
+                prefetch()
+            metas = gathered_meta[src]
+            if src == pp_rank:
+                send = carry and src != sink_stage
+                for group in _pp_chunk_plan(metas, chunk_bytes):
+                    tensors = [own_next(*metas[i]) for i, _, _ in group]
+                    if send:
+                        if len(group) == 1:
+                            dist.send(tensors[0], dst=sink, group=pp_group)
+                        else:
+                            flat = torch.empty(
+                                group[-1][1] + group[-1][2],
+                                dtype=torch.uint8,
+                                device="cuda",
+                            )
+                            for (_, off, n), t in zip(group, tensors):
+                                flat[off : off + n].copy_(
+                                    t.reshape(-1).view(torch.uint8)
+                                )
+                            dist.send(flat, dst=sink, group=pp_group)
+                    for (i, _, _), t in zip(group, tensors):
+                        yield metas[i][0], t
+            elif is_sink:
+                src_global = members[src]
+                for group in _pp_chunk_plan(metas, chunk_bytes):
+                    if len(group) == 1:
+                        k, shape, dtype = metas[group[0][0]]
+                        t = torch.empty(shape, dtype=dtype, device="cuda")
+                        dist.recv(t, src=src_global, group=pp_group)
+                        yield k, t
+                        continue
+                    flat = torch.empty(
+                        group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"
+                    )
+                    dist.recv(flat, src=src_global, group=pp_group)
+                    yield from _pp_chunk_views(flat, metas, group)
 
     @staticmethod
     def _agreed_pp_chunk_mb() -> int:
