@@ -214,8 +214,9 @@ def test_every_example_builds_its_commands(ex, full: bool) -> None:
     if full and ex.full is None:
         pytest.skip("no full variant")
     lines: list[str] = []
+    # Four hosts: the largest GRPOPerf rows (Qwen3-32B 1-step off, 235B) span four nodes.
     runner = Runner(
-        CATALOG, _site(), Options(dry_run=True, full=full), None, echo=lines.append
+        CATALOG, _site(4), Options(dry_run=True, full=full), None, echo=lines.append
     )
     out = runner.run(ex)
     assert out.status == "SKIP" and out.reason == "dry run", out.reason
