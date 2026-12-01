@@ -469,6 +469,7 @@ class AtomActorWorker(BaseWorker):
                 "release_grads_between_updates": meg_cfg.get(
                     "release_grads_between_updates", False
                 ),
+                "ddp_bucket_size": meg_cfg.get("ddp_bucket_size"),
                 "apply_rope_fusion": meg_cfg.get("apply_rope_fusion", False),
                 "bias_activation_fusion": meg_cfg.get("bias_activation_fusion", False),
                 "attention_softmax_in_fp32": meg_cfg.get(

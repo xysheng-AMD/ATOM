@@ -271,6 +271,9 @@ class MegatronConfig:
     # Free the DDP gradient buffers between updates (restored, zeroed, at the next one),
     # so a colocated rollout can use their memory.
     release_grads_between_updates: bool = False
+    # Elements per DDP gradient bucket; None puts every gradient in one bucket,
+    # whose single reduce-scatter can be tens of GB.
+    ddp_bucket_size: int | None = None
     # Megatron fused RoPE / fused SwiGLU (TransformerConfig.apply_rope_fusion,
     # bias_activation_fusion); NeMo-RL turns both on.
     apply_rope_fusion: bool = False
