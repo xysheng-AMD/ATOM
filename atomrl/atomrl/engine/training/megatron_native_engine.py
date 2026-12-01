@@ -319,6 +319,40 @@ import re
 _LAYER_RE = re.compile(r"(decoder\.layers\.)(\d+)(\.)")
 
 
+# A PP broadcast carries a run of a stage's tensors in one byte buffer, each at
+# an offset aligned for any dtype's view.
+_PP_CHUNK_ALIGN = 16
+
+
+def _pp_chunk_plan(metas, chunk_bytes: int) -> list[list[tuple[int, int, int]]]:
+    """Runs of a stage's ``(name, shape, dtype)`` entries that one PP broadcast
+    carries, as ``[(index, offset, nbytes), ...]``: consecutive, at most
+    ``chunk_bytes`` of aligned payload each; a tensor that does not fit an
+    empty chunk goes alone. Computed from the published metadata alone, so
+    every rank of the PP group cuts the same chunks."""
+    groups: list[list[tuple[int, int, int]]] = []
+    cur: list[tuple[int, int, int]] = []
+    size = 0
+    for i, (_, shape, dtype) in enumerate(metas):
+        nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        padded = -(-nbytes // _PP_CHUNK_ALIGN) * _PP_CHUNK_ALIGN
+        if cur and size + padded > chunk_bytes:
+            groups.append(cur)
+            cur, size = [], 0
+        cur.append((i, size, nbytes))
+        size += padded
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _pp_chunk_views(flat: torch.Tensor, metas, group):
+    """The tensors of one chunk, as views of its byte buffer."""
+    for i, off, n in group:
+        name, shape, dtype = metas[i]
+        yield name, flat[off : off + n].view(dtype).view(tuple(shape))
+
+
 def _pp_layer_offset(module) -> int:
     """Local->global layer offset for this pipeline stage, from the layers themselves.
 
@@ -1585,28 +1619,60 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 queue.append(item)
                 queued_bytes += item[1].numel() * item[1].element_size()
 
+        def _own_next(k, shape, dtype) -> torch.Tensor:
+            nonlocal queued_bytes
+            if queue:
+                name, t = queue.popleft()
+                queued_bytes -= t.numel() * t.element_size()
+            else:
+                name, t = next(own)
+            _prefetch()
+            t = t.contiguous()
+            if (name, tuple(t.shape), t.dtype) != (k, tuple(shape), dtype):
+                raise AssertionError(
+                    f"PP owner produced {(name, tuple(t.shape), t.dtype)}, "
+                    f"metadata said {(k, tuple(shape), dtype)}"
+                )
+            return t
+
+        # One broadcast per run of tensors rather than per tensor: a MoE stage
+        # holds tens of thousands of expert tensors, each broadcast across nodes
+        # a latency rather than a bandwidth (Qwen3-235B at PP2: 200 s a sync).
+        chunk_bytes = self._agreed_pp_chunk_mb() << 20
         for src in range(pp):
             src_global = dist.get_global_rank(pp_group, src)
             if src != pp_rank:
                 _prefetch()
-            for k, shape, dtype in gathered_meta[src]:
-                if src == pp_rank:
-                    if queue:
-                        name, t = queue.popleft()
-                        queued_bytes -= t.numel() * t.element_size()
+            metas = gathered_meta[src]
+            for group in _pp_chunk_plan(metas, chunk_bytes):
+                if len(group) == 1:
+                    k, shape, dtype = metas[group[0][0]]
+                    if src == pp_rank:
+                        t = _own_next(k, shape, dtype)
                     else:
-                        name, t = next(own)
-                    _prefetch()
-                    t = t.contiguous()
-                    if (name, tuple(t.shape), t.dtype) != (k, tuple(shape), dtype):
-                        raise AssertionError(
-                            f"PP owner produced {(name, tuple(t.shape), t.dtype)}, "
-                            f"metadata said {(k, tuple(shape), dtype)}"
-                        )
-                else:
-                    t = torch.empty(shape, dtype=dtype, device="cuda")
-                dist.broadcast(t, src=src_global, group=pp_group)
-                yield k, t
+                        t = torch.empty(shape, dtype=dtype, device="cuda")
+                    dist.broadcast(t, src=src_global, group=pp_group)
+                    yield k, t
+                    continue
+                flat = torch.empty(
+                    group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"
+                )
+                if src == pp_rank:
+                    for i, off, n in group:
+                        t = _own_next(*metas[i])
+                        flat[off : off + n].copy_(t.reshape(-1).view(torch.uint8))
+                dist.broadcast(flat, src=src_global, group=pp_group)
+                yield from _pp_chunk_views(flat, metas, group)
+
+    @staticmethod
+    def _agreed_pp_chunk_mb() -> int:
+        """``ATOMRL_SYNC_PP_CHUNK_MB`` (default 512; 0 = a broadcast per tensor),
+        the smallest set anywhere: every rank of a PP group must cut the same
+        chunks. Collective over the default group."""
+        local = int(os.environ.get("ATOMRL_SYNC_PP_CHUNK_MB", "512") or 0)
+        low = torch.tensor([local], dtype=torch.int64, device="cuda")
+        dist.all_reduce(low, op=dist.ReduceOp.MIN)
+        return max(0, int(low[0]))
 
     @staticmethod
     def _agreed_prefetch_mb() -> int:
