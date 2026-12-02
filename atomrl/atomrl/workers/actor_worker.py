@@ -1110,9 +1110,10 @@ class AtomActorWorker(BaseWorker):
     def rdma_preflight(self, interface: str, hca: str) -> dict[str, Any]:
         from pathlib import Path
 
+        from atomrl.utils.ib_devices import ib_devices_matching
+
         uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        hca_path = Path("/sys/class/infiniband") / hca
-        if not uverbs or not hca_path.exists():
+        if not uverbs or not ib_devices_matching(hca):
             raise RuntimeError(
                 f"RDMA unavailable in actor container: uverbs={uverbs}, hca={hca}"
             )
