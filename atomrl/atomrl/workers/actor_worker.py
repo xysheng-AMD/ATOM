@@ -830,12 +830,33 @@ class AtomActorWorker(BaseWorker):
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
         before = float(torch.cuda.memory_reserved())
+        free_before = float(torch.cuda.mem_get_info()[0])
         gc.collect()
         torch.cuda.empty_cache()
+        after = float(torch.cuda.memory_reserved())
         return {
             "reserved_before_bytes": before,
-            "reserved_after_bytes": float(torch.cuda.memory_reserved()),
+            "reserved_after_bytes": after,
+            "free_wait_s": self._wait_until_free(free_before + before - after),
         }
+
+    @staticmethod
+    def _wait_until_free(target_bytes: float, timeout_s: float = 30.0) -> float:
+        """Wait until the driver counts ``target_bytes`` of the device as free.
+
+        The driver clears freed VRAM before it is free again, which takes seconds
+        for the ~170 GB a Qwen3-32B actor gives back. A colocated rollout that
+        allocates in that window (ATOM waking its weights) overcommits the device,
+        KFD evicts this process's memory -- RCCL's peer-mapped buffers among it --
+        and a later collective deadlocks.
+        """
+        start = time.monotonic()
+        while (
+            torch.cuda.mem_get_info()[0] < target_bytes - (1 << 30)
+            and time.monotonic() - start < timeout_s
+        ):
+            time.sleep(0.1)
+        return time.monotonic() - start
 
     def get_memory_stats(self) -> dict[str, float]:
         """Return current-step peak memory counters for this actor rank."""
