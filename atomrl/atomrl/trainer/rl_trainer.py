@@ -1272,8 +1272,13 @@ class RLTrainer:
                     "\n        ".join(_fmt(r) for r in send_results),
                     "\n        ".join(_fmt(r) for r in recv_results),
                 )
-        # 3) wake KV cache so the next rollout can run.
+        # 3) wake KV cache so the next rollout can run. The export's buckets and
+        # layout conversions went back to the actors' allocator caches after the
+        # release above; ATOM sized its KV cache without them, so they go back to
+        # the driver first. With them held, Qwen3-32B's KV wake overcommitted the
+        # device, KFD evicted the actors' memory, and RCCL deadlocked later.
         if sleeping:
+            self._release_actor_cached_memory()
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_rdma(self, mgr) -> None:
