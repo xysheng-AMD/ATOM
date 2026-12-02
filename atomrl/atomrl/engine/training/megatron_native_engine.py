@@ -2482,6 +2482,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return self._update_policy(batch)
         finally:
             self.release_grad_buffers()
+            self.release_fp8_weight_caches()
 
     def _update_policy(self, batch):
         if self._spec.pre_forward_check is not None:
