@@ -25,12 +25,19 @@ def _fake_cuda(monkeypatch, free_seq, reserved_seq):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
 
+def _no_sysfs(monkeypatch):
+    monkeypatch.setattr(
+        AtomActorWorker, "_device_vram_used", staticmethod(lambda: None)
+    )
+
+
 def test_release_waits_until_the_driver_has_the_memory_back(monkeypatch):
     # 20 GB free, 170 GB released, and the driver -- clearing what was freed --
     # hands it back over three polls. ATOM woke inside that window before.
     _fake_cuda(
         monkeypatch, [20 * GB, 60 * GB, 120 * GB, 190 * GB], [270 * GB, 100 * GB]
     )
+    _no_sysfs(monkeypatch)
     sleeps = []
     monkeypatch.setattr("atomrl.workers.actor_worker.time.sleep", sleeps.append)
 
@@ -43,6 +50,7 @@ def test_release_waits_until_the_driver_has_the_memory_back(monkeypatch):
 
 def test_release_stops_waiting_after_the_timeout(monkeypatch):
     _fake_cuda(monkeypatch, [20 * GB, 30 * GB], [270 * GB, 100 * GB])
+    _no_sysfs(monkeypatch)
     clock = iter(range(0, 1000, 10))
     monkeypatch.setattr(
         "atomrl.workers.actor_worker.time.monotonic", lambda: next(clock)
@@ -52,3 +60,20 @@ def test_release_stops_waiting_after_the_timeout(monkeypatch):
     stats = object.__new__(AtomActorWorker).free_cached_memory()
 
     assert stats["free_wait_s"] >= 30
+
+
+def test_release_waits_for_the_devices_used_count_when_sysfs_has_it(monkeypatch):
+    # mem_get_info reports the released memory free at once (it waited 0.0 s on
+    # Qwen3-32B); the device's used count is what stays high while the driver
+    # clears it.
+    _fake_cuda(monkeypatch, [20 * GB], [270 * GB, 100 * GB])
+    used = iter([280 * GB, 270 * GB, 200 * GB, 110 * GB])
+    monkeypatch.setattr(
+        AtomActorWorker, "_device_vram_used", staticmethod(lambda: next(used))
+    )
+    sleeps = []
+    monkeypatch.setattr("atomrl.workers.actor_worker.time.sleep", sleeps.append)
+
+    object.__new__(AtomActorWorker).free_cached_memory()
+
+    assert len(sleeps) == 2
