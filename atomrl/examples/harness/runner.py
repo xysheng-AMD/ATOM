@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import os
 import re
 import secrets
@@ -265,6 +266,13 @@ class Runner:
         mounts.update({m: m for m in self.site.mounts})
         if self.opts.atom_src and image.atom_mount:
             mounts[image.atom_mount] = self.opts.atom_src
+        # A container another site created without these (e.g. a host library
+        # bound over the image's) must not be restarted in their place.
+        args = list(image.run_args)
+        for flag, value in itertools.pairwise(args):
+            if flag in ("-v", "--volume"):
+                src, _, rest = value.partition(":")
+                mounts[rest.split(":")[0]] = src
         return {os.path.normpath(k): os.path.normpath(v) for k, v in mounts.items()}
 
     # ---------------------------------------------------------------- preflight
