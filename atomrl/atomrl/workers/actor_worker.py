@@ -793,12 +793,58 @@ class AtomActorWorker(BaseWorker):
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
         before = float(torch.cuda.memory_reserved())
+        used_before = self._device_vram_used()
+        free_before = float(torch.cuda.mem_get_info()[0])
         gc.collect()
         torch.cuda.empty_cache()
+        after = float(torch.cuda.memory_reserved())
         return {
             "reserved_before_bytes": before,
-            "reserved_after_bytes": float(torch.cuda.memory_reserved()),
+            "reserved_after_bytes": after,
+            "free_wait_s": self._wait_until_free(
+                used_before, free_before, before - after
+            ),
         }
+
+    @staticmethod
+    def _device_vram_used() -> float | None:
+        """The driver's used-VRAM count of this process's device, from sysfs."""
+        try:
+            p = torch.cuda.get_device_properties(torch.cuda.current_device())
+            bdf = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+            with open(f"/sys/bus/pci/devices/{bdf}/mem_info_vram_used") as f:
+                return float(f.read())
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return None
+
+    @classmethod
+    def _wait_until_free(
+        cls,
+        used_before: float | None,
+        free_before: float,
+        released: float,
+        timeout_s: float = 30.0,
+    ) -> float:
+        """Wait until the driver counts the ``released`` bytes as free again.
+
+        The driver clears freed VRAM before it is free again, which takes seconds
+        for the ~170 GB a Qwen3-32B actor gives back. A colocated rollout that
+        allocates in that window (ATOM waking its weights) overcommits the device,
+        KFD evicts this process's memory -- RCCL's peer-mapped buffers among it --
+        and a later collective deadlocks. ``mem_get_info`` reports the memory
+        free at once; the device's used count in sysfs is the one that lags.
+        """
+
+        def freed() -> bool:
+            used = cls._device_vram_used()
+            if used is not None and used_before is not None:
+                return used <= used_before - released + (2 << 30)
+            return torch.cuda.mem_get_info()[0] >= free_before + released - (1 << 30)
+
+        start = time.monotonic()
+        while not freed() and time.monotonic() - start < timeout_s:
+            time.sleep(0.1)
+        return time.monotonic() - start
 
     def get_memory_stats(self) -> dict[str, float]:
         """Return current-step peak memory counters for this actor rank."""

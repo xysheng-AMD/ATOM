@@ -746,9 +746,11 @@ class RLTrainer:
             for s in stats
         ) / (1 << 30)
         logger.info(
-            "Released actor allocator cache before ATOM rollout: %.2f GiB over %d ranks.",
+            "Released actor allocator cache before ATOM rollout: %.2f GiB over %d "
+            "ranks; the driver had it free after %.1f s.",
             freed_gb,
             len(stats),
+            max((float(s.get("free_wait_s", 0.0)) for s in stats), default=0.0),
         )
 
     def _setup_ray_atom_rollout(
