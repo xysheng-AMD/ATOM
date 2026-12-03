@@ -158,8 +158,14 @@ examples:
     aliases: ["B2-12P4"]
     title: "B2 with 12 trainers (8 + 4, Megatron native EP4 x DP3) and ATOM TP1 x 4 on the second node's other GPUs"
     compile_cache_key: grpoperf Qwen3-30B-A3B bf16
-    env:
+    env: &split_12p4_env
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      # With expandable_segments the trainers' released memory stays out of the device's
+      # free pool (its used count held at the training peak while the trainers fell to
+      # 108 GB); FP8 training then ran out of memory in step 5's log-prob pass. Off, the
+      # BF16 entry is also 1.9% faster (3,069 against 3,012 tokens/s/GPU).
+      PYTORCH_ALLOC_CONF: ""
+      PYTORCH_CUDA_ALLOC_CONF: ""
     smoke:
       config: configs/grpo_qwen3_30b_a3b_1stepoff_2node.yaml
       overrides: &split_12p4
@@ -194,8 +200,7 @@ examples:
     aliases: ["F2-12P4"]
     title: "F2 with B2-12P4's layout: 12 trainers (EP4 x DP3) and ATOM ptpc_fp8 TP1 x 4"
     compile_cache_key: grpoperf Qwen3-30B-A3B fp8
-    env:
-      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+    env: *split_12p4_env
     smoke:
       config: configs/grpo_qwen3_30b_a3b_1stepoff_fp8gen_2node.yaml
       overrides: *split_12p4
