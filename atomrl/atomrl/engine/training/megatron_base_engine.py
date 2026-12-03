@@ -507,8 +507,25 @@ class MegatronBaseEngine(BaseEngine):
                     stats["rc_kl_tok"] = tok
         return loss, stats
 
+    # ---- TE's cached FP8 weight copies ----
+    def _requantize_fp8_weights(self) -> None:
+        """Have every TE layer cast its FP8 weight afresh on its next forward.
+
+        Under FP8 training TE keeps each layer's FP8 weight (and its transpose)
+        across forwards and casts it again only while the layer's
+        ``is_first_microbatch`` is set. Megatron's pipeline schedules set it on
+        every call; the loops here do not, so without this every forward after
+        the first -- the reference policy's, and each update's after an
+        optimizer step -- would read the first forward's weights."""
+        if not isinstance(self.module, torch.nn.Module):
+            return
+        for m in self.module.modules():
+            if hasattr(m, "is_first_microbatch"):
+                m.is_first_microbatch = True
+
     # ---- engine-level compute_log_probs (actor delegates here) ----
     def engine_compute_log_probs(self, batch: DataProto) -> DataProto:
+        self._requantize_fp8_weights()
         seqs = batch["input_ids"]
         B, S = seqs.shape
         am = batch.tensors.get("attention_mask")
@@ -572,6 +589,7 @@ class MegatronBaseEngine(BaseEngine):
 
     # ---- engine-level DAPO/GRPO/SFT update (actor delegates here) ----
     def engine_update_policy(self, batch: DataProto) -> dict[str, float]:
+        self._requantize_fp8_weights()
         if batch.batch_size == 0:
             return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
         meta = dict(batch.meta)
