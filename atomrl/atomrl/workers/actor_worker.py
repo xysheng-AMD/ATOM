@@ -818,7 +818,9 @@ class AtomActorWorker(BaseWorker):
             torch.cuda.reset_peak_memory_stats()
         return True
 
-    def free_cached_memory(self) -> dict[str, float]:
+    def free_cached_memory(
+        self, need_free_bytes: float | None = None, drain: bool = False
+    ) -> dict[str, float]:
         """Give the allocator's unused cached segments back to the driver.
 
         FSDP2 sharding frees the pre-shard full-precision weights, but they stay
@@ -826,21 +828,33 @@ class AtomActorWorker(BaseWorker):
         ``empty_cache()``. A colocated rollout engine that budgets its KV cache
         from ``mem_get_info`` sees that cache as occupied, so it has to be
         returned before the engine is created.
+
+        By default this waits until the driver has cleared all of it. With
+        ``need_free_bytes`` it returns as soon as the device has that much free
+        -- what the rollout allocates next -- and leaves the rest clearing;
+        ``drain`` then waits until the driver has cleared everything released
+        since, before an allocation that needs it all.
         """
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
         before = float(torch.cuda.memory_reserved())
         used_before = self._device_vram_used()
-        free_before = float(torch.cuda.mem_get_info()[0])
+        free_before, total = (float(x) for x in torch.cuda.mem_get_info())
+        if used_before is not None and not drain:
+            self._vram_count_offset = used_before - (total - free_before)
         gc.collect()
         torch.cuda.empty_cache()
         after = float(torch.cuda.memory_reserved())
+        if drain and getattr(self, "_vram_count_offset", None) is not None:
+            wait_s = self._wait_until_cleared()
+        else:
+            wait_s = self._wait_until_free(
+                used_before, free_before, before - after, need_free_bytes
+            )
         return {
             "reserved_before_bytes": before,
             "reserved_after_bytes": after,
-            "free_wait_s": self._wait_until_free(
-                used_before, free_before, before - after
-            ),
+            "free_wait_s": wait_s,
         }
 
     @staticmethod
@@ -860,9 +874,11 @@ class AtomActorWorker(BaseWorker):
         used_before: float | None,
         free_before: float,
         released: float,
+        need_free_bytes: float | None = None,
         timeout_s: float = 30.0,
     ) -> float:
-        """Wait until the driver counts the ``released`` bytes as free again.
+        """Wait until the driver counts the ``released`` bytes as free again,
+        or, given ``need_free_bytes``, until the device has that much free.
 
         The driver clears freed VRAM before it is free again, which takes seconds
         for the ~170 GB a Qwen3-32B actor gives back. A colocated rollout that
@@ -875,12 +891,38 @@ class AtomActorWorker(BaseWorker):
         def freed() -> bool:
             used = cls._device_vram_used()
             if used is not None and used_before is not None:
+                if (
+                    need_free_bytes is not None
+                    and torch.cuda.mem_get_info()[1] - used >= need_free_bytes
+                ):
+                    return True
                 return used <= used_before - released + (2 << 30)
             return torch.cuda.mem_get_info()[0] >= free_before + released - (1 << 30)
 
         start = time.monotonic()
         while not freed() and time.monotonic() - start < timeout_s:
             time.sleep(0.1)
+        return time.monotonic() - start
+
+    def _wait_until_cleared(self, timeout_s: float = 30.0) -> float:
+        """Wait until the driver has cleared everything this device released.
+
+        The runtime counts released memory free at once and the driver's used
+        count drops only as it clears it (about 33 GiB/s on MI355X), so the gap
+        between the two, beyond the one measured before the last release, is
+        what is still being cleared.
+        """
+
+        def cleared() -> bool:
+            used = self._device_vram_used()
+            if used is None:
+                return True
+            free, total = torch.cuda.mem_get_info()
+            return used - (total - free) <= self._vram_count_offset + (1 << 30)
+
+        start = time.monotonic()
+        while not cleared() and time.monotonic() - start < timeout_s:
+            time.sleep(0.05)
         return time.monotonic() - start
 
     def get_memory_stats(self) -> dict[str, float]:

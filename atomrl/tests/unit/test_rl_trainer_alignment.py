@@ -578,7 +578,7 @@ def test_ipc_sync_frees_actor_cache_before_waking_the_rollout(use_atom) -> None:
             wake=lambda tags=None: calls.append(("wake", tuple(tags or ()))),
         ),
         _ipc_endpoints_match_actors=lambda mgr: True,
-        _release_actor_cached_memory=lambda: calls.append("free"),
+        _release_actor_cached_memory=lambda before=None: calls.append(f"free:{before}"),
         global_step=0,
         config=SimpleNamespace(
             weight_sync=WeightSyncConfig(),
@@ -595,7 +595,7 @@ def test_ipc_sync_frees_actor_cache_before_waking_the_rollout(use_atom) -> None:
     with pytest.raises(_Stop):
         RLTrainer._sync_weights_ipc(stub)
 
-    assert calls == ["free", ("wake", ("weights",)), "send"]
+    assert calls == ["free:weights", ("wake", ("weights",)), "send"]
 
 
 class _Ref:
@@ -635,7 +635,7 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(monkeypatch) -> No
             wake=lambda tags=None: calls.append(("wake", tuple(tags or ()))),
         ),
         _ipc_endpoints_match_actors=lambda mgr: True,
-        _release_actor_cached_memory=lambda: calls.append("free"),
+        _release_actor_cached_memory=lambda before=None: calls.append(f"free:{before}"),
         global_step=0,
         config=SimpleNamespace(
             weight_sync=WeightSyncConfig(),
@@ -652,11 +652,11 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(monkeypatch) -> No
     RLTrainer._sync_weights_ipc(stub)
 
     assert calls == [
-        "free",
+        "free:weights",
         ("wake", ("weights",)),
         "recv",
         "send",
-        "free",
+        "free:kv_cache",
         ("wake", ("kv_cache",)),
     ]
 

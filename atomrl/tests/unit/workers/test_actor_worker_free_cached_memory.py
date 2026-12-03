@@ -77,3 +77,48 @@ def test_release_waits_for_the_devices_used_count_when_sysfs_has_it(monkeypatch)
     object.__new__(AtomActorWorker).free_cached_memory()
 
     assert len(sleeps) == 2
+
+
+def _used_counts(monkeypatch, values):
+    used, last = iter(values), {}
+
+    def device_vram_used():
+        last["v"] = next(used, last.get("v"))
+        return last["v"]
+
+    monkeypatch.setattr(
+        AtomActorWorker, "_device_vram_used", staticmethod(device_vram_used)
+    )
+
+
+def test_release_stops_waiting_once_the_rollouts_next_allocation_fits(monkeypatch):
+    # Qwen3-32B gives back ~164 GiB, which the driver takes 5.1 s to clear;
+    # ATOM's weights need about 50 GiB of it, free after the second poll here.
+    _fake_cuda(monkeypatch, [10 * GB], [270 * GB, 100 * GB])
+    _used_counts(monkeypatch, [290 * GB, 285 * GB, 260 * GB, 245 * GB, 130 * GB])
+    sleeps = []
+    monkeypatch.setattr("atomrl.workers.actor_worker.time.sleep", sleeps.append)
+
+    object.__new__(AtomActorWorker).free_cached_memory(need_free_bytes=50 * GB)
+
+    assert len(sleeps) == 2
+
+
+def test_drain_waits_until_the_driver_has_cleared_the_earlier_release(monkeypatch):
+    # The first release returned with ~110 GiB still being cleared; ATOM's KV
+    # wake needs all of it. The runtime already counts it free, the driver's
+    # used count catches up as it clears; 0.3 GiB apart before any release.
+    worker = object.__new__(AtomActorWorker)
+    _fake_cuda(monkeypatch, [int(9.7 * GB)], [270 * GB, 100 * GB])
+    _used_counts(monkeypatch, [290 * GB, 245 * GB])
+    monkeypatch.setattr("atomrl.workers.actor_worker.time.sleep", lambda s: None)
+    worker.free_cached_memory(need_free_bytes=50 * GB)
+
+    _fake_cuda(monkeypatch, [180 * GB], [110 * GB, 108 * GB])
+    _used_counts(monkeypatch, [200 * GB, 200 * GB, 150 * GB, int(120.5 * GB), 120 * GB])
+    sleeps = []
+    monkeypatch.setattr("atomrl.workers.actor_worker.time.sleep", sleeps.append)
+
+    worker.free_cached_memory(drain=True)
+
+    assert len(sleeps) == 2
