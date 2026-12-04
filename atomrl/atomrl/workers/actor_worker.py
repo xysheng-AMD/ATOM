@@ -92,6 +92,28 @@ def _whole_tensors(params):
         yield name, param.full_tensor() if isinstance(param, DTensor) else param
 
 
+def _drop_rope_tables() -> None:
+    """Empty Megatron's per-length RoPE table cache before giving memory back.
+
+    ``RotaryEmbedding.forward`` is an ``lru_cache(maxsize=32)`` keyed by sequence
+    length, and dynamic micro batches refill it inside every step. Each 1-2 MiB
+    table is carved out of whatever cached block is free, often a freed activation
+    segment, and keeps that whole segment from going back to the driver: 29-48 GiB
+    a GPU on Qwen3-8B on-policy, the difference that made a colocated ATOM's KV
+    wake fail on one GPU and not the next. The next forward recomputes the same
+    tables.
+    """
+    try:
+        from megatron.core.models.common.embeddings.rotary_pos_embedding import (
+            RotaryEmbedding,
+        )
+    except ImportError:
+        return
+    clear = getattr(RotaryEmbedding.forward, "cache_clear", None)
+    if clear is not None:
+        clear()
+
+
 class AtomActorWorker(BaseWorker):
     """Trainable policy worker using the Engine abstraction layer.
 
@@ -842,6 +864,7 @@ class AtomActorWorker(BaseWorker):
         free_before, total = (float(x) for x in torch.cuda.mem_get_info())
         if used_before is not None and not drain:
             self._vram_count_offset = used_before - (total - free_before)
+        _drop_rope_tables()
         gc.collect()
         torch.cuda.empty_cache()
         after = float(torch.cuda.memory_reserved())

@@ -122,3 +122,30 @@ def test_drain_waits_until_the_driver_has_cleared_the_earlier_release(monkeypatc
     worker.free_cached_memory(drain=True)
 
     assert len(sleeps) == 2
+
+
+def test_release_drops_the_cached_rope_tables_first(monkeypatch):
+    """Each cached RoPE table pins a whole freed segment; they go before the release."""
+    import sys
+    import types
+
+    order = []
+    mod = types.ModuleType(
+        "megatron.core.models.common.embeddings.rotary_pos_embedding"
+    )
+
+    class RotaryEmbedding:
+        def forward(self):
+            return None
+
+    RotaryEmbedding.forward.cache_clear = lambda: order.append("rope")
+    mod.RotaryEmbedding = RotaryEmbedding
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    _fake_cuda(monkeypatch, [200 * GB], [270 * GB, 100 * GB])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: order.append("empty"))
+    _no_sysfs(monkeypatch)
+    monkeypatch.setattr("atomrl.workers.actor_worker.time.sleep", lambda s: None)
+
+    object.__new__(AtomActorWorker).free_cached_memory()
+
+    assert order == ["rope", "empty"]
