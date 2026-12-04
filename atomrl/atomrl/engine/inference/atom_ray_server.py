@@ -1118,17 +1118,32 @@ class ATOMReplicaManager:
             "0" if dynamo_required else "<inherited>",
             os.environ.get("TORCHDYNAMO_DISABLE", "<unset>"),
         )
-        for i, s in enumerate(self.servers):
-            ray.get(s.launch.remote())
-            logger.info(
-                "ATOMReplicaManager: replica %d/%d launched.", i + 1, num_replicas
-            )
+        self._launch_servers()
         logger.info(
             "ATOMReplicaManager: launched %d colocated rollout replicas (atom_tp=%d, workers=%d).",
             num_replicas,
             atom_tp,
             num_workers,
         )
+
+    def _launch_servers(self) -> None:
+        """Start every replica's engine, one after another unless
+        ``ATOMRL_ATOM_PARALLEL_LAUNCH=1``.
+
+        Each replica loads its own copy of the weights from local disk, so one at a
+        time costs the sum: about 10 minutes a TP8 Qwen3-235B-A22B replica, 40 for
+        four, before the first step.
+        """
+        import ray
+
+        n = len(self.servers)
+        if os.environ.get("ATOMRL_ATOM_PARALLEL_LAUNCH", "0") == "1":
+            ray.get([s.launch.remote() for s in self.servers])
+            logger.info("ATOMReplicaManager: %d replicas launched together.", n)
+            return
+        for i, s in enumerate(self.servers):
+            ray.get(s.launch.remote())
+            logger.info("ATOMReplicaManager: replica %d/%d launched.", i + 1, n)
 
     def _torch_compile_enabled(self) -> bool:
         """True when the ATOM engine will run torch.compile (no-eager or level>0)."""
