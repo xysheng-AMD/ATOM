@@ -766,3 +766,61 @@ examples:
     full:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_8node.yaml
       overrides: *colocated8
+
+  - id: grpoperf-qwen3-235b-onpolicy-fp8gen-8node
+    aliases: ["Q235-ON8-F8"]
+    title: "Q235-ON8-F8: Q235-ON8 with FP8 generation (ATOM online ptpc_fp8, first 3 and last 18 layers BF16)"
+    nodes: 8
+    needs: [rdma]
+    compile_cache_key: grpoperf Qwen3-235B-A22B fp8
+    requires:
+      - models/Qwen3-235B-A22B
+      - data/omi2_train_1M/train.parquet
+      - data/omi2_train_1M/val.parquet
+    env:
+      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      WEIGHT_SYNC_BACKEND: auto
+      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      PYTORCH_ALLOC_CONF: ""
+      PYTORCH_CUDA_ALLOC_CONF: ""
+      ATOMRL_DISABLE_CUSTOM_AR: "0"  # as Q32-ON: ATOM TP8
+    smoke:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_fp8gen_8node.yaml
+      overrides: *colocated8
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_fp8gen_8node.yaml
+      overrides: *colocated8
+
+  - id: grpoperf-qwen3-235b-onpolicy-mxfp8gen-8node
+    aliases: ["Q235-ON8-MX"]
+    title: "Q235-ON8-MX: Q235-ON8 with MXFP8 generation (first 3 and last 18 layers BF16)"
+    nodes: 8
+    needs: [rdma]
+    compile_cache_key: grpoperf Qwen3-235B-A22B mxfp8
+    requires:
+      - models/Qwen3-235B-A22B
+      - data/omi2_train_1M/train.parquet
+      - data/omi2_train_1M/val.parquet
+    env:
+      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      WEIGHT_SYNC_BACKEND: auto
+      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      PYTORCH_ALLOC_CONF: ""
+      PYTORCH_CUDA_ALLOC_CONF: ""
+      ATOMRL_DISABLE_CUSTOM_AR: "0"  # as Q32-ON: ATOM TP8
+    smoke:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_mxfp8gen_8node.yaml
+      overrides: *colocated8
+      checks:
+        step: 8
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_mxfp8gen_8node.yaml
+      overrides: *colocated8
