@@ -51,6 +51,32 @@ def rebuild_ipc_handle(
     return func(*list_args)
 
 
+def _copy_to_every_gpu(
+    src: torch.Tensor,
+    dsts: dict[int, torch.Tensor],
+    streams: dict[int, "torch.cuda.Stream"],
+) -> None:
+    """Copy one packed bucket into every GPU's buffer and wait for all of them.
+
+    A copy between two GPUs runs on the current stream of the source device, so
+    copies issued on one stream run one after another. Each destination gets its
+    own stream on the source device instead, and the copies overlap across the
+    GPU links.
+    """
+    n = src.numel()
+    ready = torch.cuda.Event()
+    ready.record(torch.cuda.current_stream(src.device))
+    for i, dst in dsts.items():
+        stream = streams[i]
+        stream.wait_event(ready)
+        with torch.cuda.stream(stream):
+            dst[:n].copy_(src, non_blocking=True)
+    for stream in streams.values():
+        stream.synchronize()
+    for i in dsts:
+        torch.cuda.synchronize(i)
+
+
 def _abort_weight_sync(core_mgr, path: str) -> None:
     """Best-effort close of a sync whose sender stopped before its last bucket."""
     if not core_mgr.claim_weight_sync_abort():
@@ -236,11 +262,13 @@ def load_weights_via_ipc(
     use_per_gpu = num_gpus > 1
     per_gpu_buffers = {}
     per_gpu_ipc_handles = {}
+    copy_streams = {}
     if use_per_gpu:
         for i in range(num_gpus):
             buf = torch.empty(bucket_size, dtype=torch.uint8, device=f"cuda:{i}")
             per_gpu_buffers[i] = buf
             per_gpu_ipc_handles[i] = reduce_tensor(buf)
+            copy_streams[i] = torch.cuda.Stream(device=device)
         logger.info(
             f"load_weights_via_ipc: allocated {num_gpus} per-GPU IPC "
             f"buffers ({bucket_size / (1 << 20):.1f} MiB each)"
@@ -270,13 +298,7 @@ def load_weights_via_ipc(
                 torch.cuda.synchronize(device)
                 started = True
                 if use_per_gpu:
-                    # D2D copy from primary buffer to each per-GPU buffer
-                    src_slice = buffer[:offset]
-                    for i in range(num_gpus):
-                        per_gpu_buffers[i][:offset].copy_(src_slice, non_blocking=True)
-                    # Synchronize all GPUs to ensure D2D copies are complete
-                    for i in range(num_gpus):
-                        torch.cuda.synchronize(i)
+                    _copy_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                     core_mgr.broadcast_utility_command_sync(
                         "update_weights_ipc",
                         ipc_handle=None,
@@ -319,12 +341,7 @@ def load_weights_via_ipc(
             torch.cuda.synchronize(device)
             started = True
             if use_per_gpu:
-                src_slice = buffer[:offset]
-                for i in range(num_gpus):
-                    per_gpu_buffers[i][:offset].copy_(src_slice, non_blocking=True)
-                # Synchronize all GPUs to ensure D2D copies are complete
-                for i in range(num_gpus):
-                    torch.cuda.synchronize(i)
+                _copy_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                 core_mgr.broadcast_utility_command_sync(
                     "update_weights_ipc",
                     ipc_handle=None,
@@ -348,6 +365,7 @@ def load_weights_via_ipc(
         del buffer
         del per_gpu_buffers
         del per_gpu_ipc_handles
+        del copy_streams
         gc.collect()
         torch.cuda.ipc_collect()
         torch.cuda.empty_cache()
