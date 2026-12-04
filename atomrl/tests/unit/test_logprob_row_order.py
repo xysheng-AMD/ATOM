@@ -60,8 +60,22 @@ def test_balanced_order_is_the_updates_order() -> None:
     assert batch.tensors["input_ids"][:, 0].tolist() == perm
     loads = [sum(LENS[i] for i in perm[:4]), sum(LENS[i] for i in perm[4:])]
     assert loads == [18, 18]
-    assert RLTrainer._balanced_row_order(mask, 3) is None
+    assert RLTrainer._balanced_row_order(mask, 9) is None
     assert RLTrainer._balanced_row_order(None, 2) is None
+
+
+def test_balanced_order_with_uneven_shards() -> None:
+    """8 rows over 3 workers: DataProto.split gives 2 / 3 / 3 rows."""
+    mask = _mask([8, 7, 6, 5, 4, 3, 2, 1])
+    perm = RLTrainer._balanced_row_order(mask, 3)
+    assert perm is not None and sorted(perm) == list(range(8))
+    shards = DataProto(tensors={"attention_mask": mask[perm]}).split(3)
+    assert [s.batch_size for s in shards] == [2, 3, 3]
+    loads = [int(s.tensors["attention_mask"].sum()) for s in shards]
+    # longest-first into the lightest bin with room: 8+3 / 7+4+2 / 6+5+1
+    assert loads == [11, 13, 12]
+    # the rows as they came would have split 8+7 / 6+5+4 / 3+2+1
+    assert max(loads) < 15
 
 
 def test_logprob_dispatch_shards_like_the_update_and_restores_order() -> None:

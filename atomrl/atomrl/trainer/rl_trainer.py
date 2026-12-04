@@ -4848,16 +4848,21 @@ class RLTrainer:
         if attention_mask is None:
             return None
         n = int(attention_mask.shape[0])
-        if num_workers <= 1 or n < num_workers or n % num_workers:
+        if num_workers <= 1 or n < num_workers:
             return None
-        per_worker = n // num_workers
+        # ``DataProto.split``'s shard sizes, so each bin is one worker's shard
+        # also when the rows do not divide evenly (2,048 over 14 trainers).
+        caps = [
+            (j + 1) * n // num_workers - j * n // num_workers
+            for j in range(num_workers)
+        ]
         lens = attention_mask.sum(dim=1).long().tolist()
         order = sorted(range(n), key=lambda i: -lens[i])
         bins: list[list[int]] = [[] for _ in range(num_workers)]
         loads = [0] * num_workers
         for idx in order:
             b = min(
-                (j for j in range(num_workers) if len(bins[j]) < per_worker),
+                (j for j in range(num_workers) if len(bins[j]) < caps[j]),
                 key=lambda j: loads[j],
             )
             bins[b].append(idx)
