@@ -14,14 +14,14 @@ Qwen3-30B-A3B at EP8 (16 local experts) spends 12.9 s of a step's reference
 forward and 31.9 s of its update in them, more than its FP8 GEMMs save; at
 EP4 (32 local experts) about twice that.
 
-This does the same for every split in three launches: a segmented amax, the
-scales, and a segmented cast that also writes the transpose when the
-quantizer asks for one. The scale follows TE's ``compute_scale_from_amax``
+This does the same for every split in two launches: a segmented amax, and a
+segmented cast that derives each split's scale and also writes the transpose
+when the quantizer asks for one. The scale follows TE's ``compute_scale_from_amax``
 (``recipe_common.cuh``) and ``scale_inv`` its correctly rounded reciprocal,
 so the bytes match TE's split by split
 (``tests/unit/engine/test_te_grouped_fp8_quant.py``). A call it does not
-cover -- other quantizers, mixed settings, ``use_existing_amax``, CPU
-offloading -- goes to TE's own ``split_quantize``.
+cover -- other quantizers, mixed settings, ``use_existing_amax``, amax
+reduction, CPU offloading -- goes to TE's own ``split_quantize``.
 
 Opt-in with ``ATOMRL_TE_GROUPED_FP8_QUANT=1``.
 """
@@ -51,19 +51,23 @@ if triton is not None:
     def _segment_amax_kernel(
         x_ptr,
         offsets_ptr,
-        amax_ptr,
+        partial_ptr,
         K,
+        TILES,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
+        # Every (split, tile) program writes its tile's max, zero past the
+        # split's end, so the cast kernel can reduce them without atomics.
         seg = tl.program_id(0)
+        tile = tl.program_id(1)
         start = tl.load(offsets_ptr + seg)
         end = tl.load(offsets_ptr + seg + 1)
-        row0 = start + tl.program_id(1) * BLOCK_M
+        row0 = start + tile * BLOCK_M
+        acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
         if row0 < end:
             rows = row0 + tl.arange(0, BLOCK_M)
             row_ok = rows < end
-            acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
             for k0 in range(0, K, BLOCK_K):
                 cols = k0 + tl.arange(0, BLOCK_K)
                 mask = row_ok[:, None] & (cols[None, :] < K)
@@ -73,57 +77,53 @@ if triton is not None:
                     other=0.0,
                 )
                 acc = tl.maximum(acc, tl.abs(x.to(tl.float32)))
-            tl.atomic_max(amax_ptr + seg, tl.max(tl.max(acc, axis=1), axis=0))
-
-    @triton.jit
-    def _scale_kernel(
-        amax_ptr,
-        scale_ptr,
-        scale_inv_ptr,
-        n,
-        max_fp8,
-        epsilon,
-        FORCE_POW_2: tl.constexpr,
-        BLOCK: tl.constexpr,
-    ):
-        i = tl.arange(0, BLOCK)
-        ok = i < n
-        amax = tl.load(amax_ptr + i, mask=ok, other=1.0)
-        amax = tl.where(amax < epsilon, epsilon, amax)
-        nan = amax != amax  # noqa: PLR0124 - Triton has no portable isnan
-        unit = (amax == float("inf")) | (amax == 0.0) | nan
-        scale = tl.math.div_rn(tl.full([BLOCK], max_fp8, tl.float32), amax)
-        scale = tl.where(scale == float("inf"), 3.4028234663852886e38, scale)
-        if FORCE_POW_2:
-            bits = scale.to(tl.int32, bitcast=True) & -8388608  # 0xFF800000
-            scale = bits.to(tl.float32, bitcast=True)
-        scale = tl.where(unit, 1.0, scale)
-        tl.store(scale_ptr + i, scale, mask=ok)
-        tl.store(
-            scale_inv_ptr + i,
-            tl.math.div_rn(tl.full([BLOCK], 1.0, tl.float32), scale),
-            mask=ok,
-        )
+        tl.store(partial_ptr + seg * TILES + tile, tl.max(tl.max(acc, axis=1), axis=0))
 
     @triton.jit
     def _segment_cast_kernel(
         x_ptr,
         offsets_ptr,
-        scale_ptr,
+        partial_ptr,
+        amax_ptrs,
+        scale_ptrs,
+        scale_inv_ptr,
         out_ptr,
         out_t_ptr,
         K,
+        TILES,
+        max_fp8,
+        epsilon,
         FP8: tl.constexpr,
         TRANSPOSE: tl.constexpr,
+        FORCE_POW_2: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        BLOCK_T: tl.constexpr,
     ):
         seg = tl.program_id(0)
+        tile = tl.program_id(1)
         start = tl.load(offsets_ptr + seg)
         end = tl.load(offsets_ptr + seg + 1)
-        row0 = start + tl.program_id(1) * BLOCK_M
+        t = tl.arange(0, BLOCK_T)
+        part = tl.load(partial_ptr + seg * TILES + t, mask=t < TILES, other=0.0)
+        amax = tl.max(part, axis=0)
+        # TE's compute_scale_from_amax (recipe_common.cuh), value_for_inf = FLT_MAX.
+        a = tl.where(amax < epsilon, epsilon, amax)
+        nan = a != a  # noqa: PLR0124 - Triton has no portable isnan
+        unit = (a == float("inf")) | (a == 0.0) | nan
+        scale = tl.math.div_rn(a * 0.0 + max_fp8, a)
+        scale = tl.where(scale == float("inf"), 3.4028234663852886e38, scale)
+        if FORCE_POW_2:
+            bits = scale.to(tl.int32, bitcast=True) & -8388608  # 0xFF800000
+            scale = bits.to(tl.float32, bitcast=True)
+        scale = tl.where(unit, 1.0, scale)
+        if tile == 0:
+            # The cast kernel's reciprocal, and the state TE leaves in the quantizer.
+            tl.store(scale_inv_ptr + seg, tl.math.div_rn(scale * 0.0 + 1.0, scale))
+            tl.store(tl.load(amax_ptrs + seg).to(tl.pointer_type(tl.float32)), amax)
+            tl.store(tl.load(scale_ptrs + seg).to(tl.pointer_type(tl.float32)), scale)
+        row0 = start + tile * BLOCK_M
         if row0 < end:
-            scale = tl.load(scale_ptr + seg)
             rows = row0 + tl.arange(0, BLOCK_M)
             row_ok = rows < end
             rows64 = rows[:, None].to(tl.int64)
@@ -157,8 +157,55 @@ def _triton_fp8(torch_dtype: torch.dtype):
 class _Fused:
     """What one ``split_quantize`` call needs, or None when it is TE's to do."""
 
+    _RING = 64
+
     def __init__(self, te):
         self.te = te
+        self._slots: list[list] = []
+        self._next = 0
+        self._pointers: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _upload(self, values: list[int], dev) -> torch.Tensor:
+        """``values`` as an int32 device tensor, through reused pinned buffers.
+
+        A pageable host-to-device copy waits for the stream and a fresh pinned
+        one costs an allocation per call; a slot is reused only once the copy
+        that last read it has run.
+        """
+        slot = self._next
+        self._next = (slot + 1) % self._RING
+        if slot == len(self._slots):
+            self._slots.append([None, torch.cuda.Event()])
+        host, done = self._slots[slot]
+        if host is not None:
+            done.synchronize()
+        if host is None or host.numel() < len(values):
+            host = torch.empty(
+                max(256, len(values)), dtype=torch.int32, pin_memory=True
+            )
+            self._slots[slot][0] = host
+        host.numpy()[: len(values)] = values
+        out = host[: len(values)].to(dev, non_blocking=True)
+        done.record()
+        return out
+
+    def _state_pointers(self, quantizers, dev) -> tuple[torch.Tensor, torch.Tensor]:
+        """Device arrays of the quantizers' amax and scale addresses, cached.
+
+        Keyed by the addresses themselves, so a hit always names the buffers of
+        the quantizers at hand.
+        """
+        key = tuple(q.amax.data_ptr() for q in quantizers) + tuple(
+            q.scale.data_ptr() for q in quantizers
+        )
+        hit = self._pointers.get(key)
+        if hit is None:
+            ptrs = torch.tensor(key, dtype=torch.int64, device=dev)
+            hit = (ptrs[: len(quantizers)], ptrs[len(quantizers) :])
+            if len(self._pointers) > 4096:
+                self._pointers.clear()
+            self._pointers[key] = hit
+        return hit
 
     def plan(self, tensor, split_sections, quantizers, kwargs):
         te = self.te
@@ -180,8 +227,9 @@ class _Fused:
                 or q.dtype != q0.dtype
                 or q.force_pow_2_scales != q0.force_pow_2_scales
                 or q.amax_epsilon != q0.amax_epsilon
-                or q.with_amax_reduction != q0.with_amax_reduction
-                or q.amax_reduction_group is not q0.amax_reduction_group
+                or q.with_amax_reduction
+                or q.amax.dtype != torch.float32
+                or q.scale.dtype != torch.float32
                 or q.rowwise_usage != q0.rowwise_usage
                 or q.columnwise_usage != q0.columnwise_usage
                 or q.internal != q0.internal
@@ -202,60 +250,40 @@ class _Fused:
         bounds = [0]
         for s in split_sections:
             bounds.append(bounds[-1] + int(s))
-        # Pinned and non-blocking: a pageable copy would wait for the stream.
-        offsets = (
-            torch.tensor(bounds, dtype=torch.int32)
-            .pin_memory()
-            .to(dev, non_blocking=True)
-        )
-        amax = torch.zeros(n, dtype=torch.float32, device=dev)
+        offsets = self._upload(bounds, dev)
         longest = max(int(s) for s in split_sections)
         block_m, block_k = 32, 128
-        grid = (n, max(1, triton.cdiv(longest, block_m)))
-        if longest:
-            _segment_amax_kernel[grid](
-                x, offsets, amax, K, BLOCK_M=block_m, BLOCK_K=block_k
-            )
-        if q0.with_amax_reduction:
-            torch.distributed.all_reduce(
-                amax,
-                op=torch.distributed.ReduceOp.MAX,
-                group=q0._canonicalized_amax_reduction_group(),
-            )
+        tiles = max(1, triton.cdiv(longest, block_m))
+        grid = (n, tiles)
         fp8 = te.to_torch_fp8(q0.dtype)
-        scale = torch.empty(n, dtype=torch.float32, device=dev)
+        partial = torch.empty(n * tiles, dtype=torch.float32, device=dev)
         scale_inv = torch.empty(n, dtype=torch.float32, device=dev)
-        _scale_kernel[(1,)](
-            amax,
-            scale,
-            scale_inv,
-            n,
-            float(torch.finfo(fp8).max),
-            float(q0.amax_epsilon),
-            FORCE_POW_2=bool(q0.force_pow_2_scales),
-            BLOCK=max(16, triton.next_power_of_2(n)),
-        )
         transpose = bool(q0.columnwise_usage)
         data = torch.empty((M, K), dtype=torch.uint8, device=dev)
         data_t = torch.empty(M * K if transpose else 1, dtype=torch.uint8, device=dev)
-        if longest:
-            _segment_cast_kernel[grid](
-                x,
-                offsets,
-                scale,
-                data,
-                data_t,
-                K,
-                FP8=_triton_fp8(fp8),
-                TRANSPOSE=transpose,
-                BLOCK_M=block_m,
-                BLOCK_K=block_k,
-            )
-        torch._foreach_copy_(
-            [q.amax for q in quantizers], list(amax.view(n, 1).unbind(0))
+        amax_ptrs, scale_ptrs = self._state_pointers(quantizers, dev)
+        _segment_amax_kernel[grid](
+            x, offsets, partial, K, tiles, BLOCK_M=block_m, BLOCK_K=block_k
         )
-        torch._foreach_copy_(
-            [q.scale for q in quantizers], list(scale.view(n, 1).unbind(0))
+        _segment_cast_kernel[grid](
+            x,
+            offsets,
+            partial,
+            amax_ptrs,
+            scale_ptrs,
+            scale_inv,
+            data,
+            data_t,
+            K,
+            tiles,
+            float(torch.finfo(fp8).max),
+            float(q0.amax_epsilon),
+            FP8=_triton_fp8(fp8),
+            TRANSPOSE=transpose,
+            FORCE_POW_2=bool(q0.force_pow_2_scales),
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            BLOCK_T=max(16, triton.next_power_of_2(tiles)),
         )
         out = []
         for i, q in enumerate(quantizers):

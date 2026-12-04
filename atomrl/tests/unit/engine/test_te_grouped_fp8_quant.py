@@ -132,6 +132,9 @@ def test_internal_storage_and_fallbacks():
     existing = _quantizers(2, tex.DType.kFloat8E4M3, False)
     existing[1].use_existing_amax = True
     assert fused.plan(x, splits, existing, {}) is None
+    reduced = _quantizers(2, tex.DType.kFloat8E4M3, False)
+    reduced[0].with_amax_reduction = True
+    assert fused.plan(x, splits, reduced, {}) is None
     assert (
         fused.plan(
             x,
