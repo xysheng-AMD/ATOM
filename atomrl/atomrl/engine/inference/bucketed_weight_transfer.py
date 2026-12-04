@@ -75,6 +75,24 @@ def _debug_timeout_ms() -> int:
     return int(os.getenv("LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS", "0") or 0)
 
 
+def _ipc_buffer(size: int) -> torch.Tensor:
+    """A device buffer whose CUDA IPC handle is the plain kind any receiver opens.
+
+    With ATOMRL_ACTOR_EXPANDABLE_SEGMENTS=1 the training process allocates in
+    expandable segments; the buffer it shares is allocated outside them.
+    """
+    expandable = os.environ.get("ATOMRL_ACTOR_EXPANDABLE_SEGMENTS") == "1"
+    if expandable:
+        torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+    try:
+        return torch.empty(
+            size, dtype=torch.uint8, device=f"{_device_name()}:{_device_id()}"
+        )
+    finally:
+        if expandable:
+            torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+
+
 def _device_name() -> str:
     return "cuda"
 
@@ -339,9 +357,7 @@ class BucketedWeightSender:
         size = self.bucket_size * self.num_slots
         buffer, shm = None, None
         if not self.use_shm:
-            buffer = torch.empty(
-                size, dtype=torch.uint8, device=f"{_device_name()}:{_device_id()}"
-            )
+            buffer = _ipc_buffer(size)
             handle = reduce_tensor(buffer)
             self.socket.send_pyobj(handle)
         else:

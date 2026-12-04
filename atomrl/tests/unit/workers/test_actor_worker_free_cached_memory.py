@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 from atomrl.workers.actor_worker import AtomActorWorker
 
@@ -149,3 +150,30 @@ def test_release_drops_the_cached_rope_tables_first(monkeypatch):
     object.__new__(AtomActorWorker).free_cached_memory()
 
     assert order == ["rope", "empty"]
+
+
+def test_the_actor_switches_to_expandable_segments_before_building(monkeypatch):
+    """Set before the first allocation, so every segment of the model is one."""
+    monkeypatch.setenv("ATOMRL_ACTOR_EXPANDABLE_SEGMENTS", "1")
+    settings: list[str] = []
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", settings.append)
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {"policy": {"training_backend": "not-a-backend"}}
+
+    with pytest.raises(ValueError, match="Unknown policy.training_backend"):
+        worker.init_model()
+
+    assert settings == ["expandable_segments:True"]
+
+
+def test_the_actor_keeps_fixed_segments_by_default(monkeypatch):
+    monkeypatch.delenv("ATOMRL_ACTOR_EXPANDABLE_SEGMENTS", raising=False)
+    settings: list[str] = []
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", settings.append)
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {"policy": {"training_backend": "not-a-backend"}}
+
+    with pytest.raises(ValueError, match="Unknown policy.training_backend"):
+        worker.init_model()
+
+    assert settings == []

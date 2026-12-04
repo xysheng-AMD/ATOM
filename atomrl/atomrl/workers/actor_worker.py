@@ -114,6 +114,19 @@ def _drop_rope_tables() -> None:
         clear()
 
 
+def _use_expandable_segments() -> None:
+    """Let ``empty_cache()`` give this process's free memory back page by page.
+
+    In fixed segments a few live tensors keep a whole freed segment: the
+    per-parameter optimizer state the first ``optimizer.step()`` allocates among
+    its temporaries holds about 51 GiB a GPU on Qwen3-32B with FP8 training,
+    which a colocated ATOM then cannot wake its KV cache into. Only the training
+    process: the rollout engine's processes keep fixed segments, in which its
+    sleep gives memory back.
+    """
+    torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+
+
 class AtomActorWorker(BaseWorker):
     """Trainable policy worker using the Engine abstraction layer.
 
@@ -132,6 +145,8 @@ class AtomActorWorker(BaseWorker):
 
     def init_model(self, forward_only: bool = False) -> None:
         """Build policy network via EngineRegistry."""
+        if os.environ.get("ATOMRL_ACTOR_EXPANDABLE_SEGMENTS") == "1":
+            _use_expandable_segments()
         if forward_only:
             os.environ["ATOMRL_FORWARD_ONLY_INIT"] = "1"
             os.environ["MHC_BACKEND"] = "triton"

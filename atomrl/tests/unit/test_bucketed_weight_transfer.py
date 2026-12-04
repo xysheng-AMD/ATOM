@@ -10,6 +10,7 @@ import asyncio
 import io
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -275,3 +276,40 @@ def test_cuda_ipc_two_syncs_with_direct_send(tmp_path, options) -> None:
     finally:
         proc.join(timeout=30)
     assert proc.exitcode == 0
+
+
+@pytest.mark.parametrize("expandable", [False, True])
+def test_the_ipc_buffer_is_allocated_outside_expandable_segments(
+    monkeypatch, expandable
+) -> None:
+    """With the actor on expandable segments, the buffer it shares is not in one."""
+    if expandable:
+        monkeypatch.setenv("ATOMRL_ACTOR_EXPANDABLE_SEGMENTS", "1")
+    else:
+        monkeypatch.delenv("ATOMRL_ACTOR_EXPANDABLE_SEGMENTS", raising=False)
+    events: list[str] = []
+    real_empty = torch.empty
+
+    def empty(*size, dtype=None, device=None):
+        events.append("alloc")
+        return real_empty(*size, dtype=dtype)
+
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", events.append)
+    monkeypatch.setattr(torch, "empty", empty)
+    monkeypatch.setattr(bwt, "_device_id", lambda: 0)
+    monkeypatch.setattr(bwt, "reduce_tensor", lambda tensor: ("handle",))
+    sent: list = []
+    sender = BucketedWeightSender("ipc:///tmp/unused", bucket_size_mb=1)
+    sender.socket = SimpleNamespace(send_pyobj=sent.append, recv=lambda: b"")
+
+    sender._init_buffer()
+
+    if expandable:
+        assert events == [
+            "expandable_segments:False",
+            "alloc",
+            "expandable_segments:True",
+        ]
+    else:
+        assert events == ["alloc"]
+    assert sent == [("handle",)]
