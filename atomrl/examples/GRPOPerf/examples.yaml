@@ -681,6 +681,56 @@ examples:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_8node.yaml
       overrides: *split8
 
+  - id: grpoperf-qwen3-235b-onpolicy-sep-fp8gen-8node
+    aliases: ["Q235-ON-SEP8-F8"]
+    title: "Q235-ON-SEP8-F8: Q235-ON-SEP8 with FP8 generation (ATOM online ptpc_fp8, first 3 and last 18 layers BF16)"
+    nodes: 8
+    compile_cache_key: grpoperf Qwen3-235B-A22B fp8
+    requires:
+      - models/Qwen3-235B-A22B
+      - data/omi2_train_1M/train.parquet
+      - data/omi2_train_1M/val.parquet
+    env:
+      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
+    smoke:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_fp8gen_8node.yaml
+      overrides: *split8
+      checks:
+        step: 6
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_fp8gen_8node.yaml
+      overrides: *split8
+
+  - id: grpoperf-qwen3-235b-onpolicy-sep-mxfp8gen-8node
+    aliases: ["Q235-ON-SEP8-MX"]
+    title: "Q235-ON-SEP8-MX: Q235-ON-SEP8 with MXFP8 generation (first 3 and last 18 layers BF16)"
+    nodes: 8
+    compile_cache_key: grpoperf Qwen3-235B-A22B mxfp8
+    requires:
+      - models/Qwen3-235B-A22B
+      - data/omi2_train_1M/train.parquet
+      - data/omi2_train_1M/val.parquet
+    env:
+      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
+    smoke:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_mxfp8gen_8node.yaml
+      overrides: *split8
+      checks:
+        step: 6
+        metrics:
+          - {name: perf/throughput, info: true}
+          - {name: rollout_corr/token_mult_prob_error, info: true}
+    full:
+      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_mxfp8gen_8node.yaml
+      overrides: *split8
+
   - id: grpoperf-qwen3-235b-onpolicy-8node
     aliases: ["Q235-ON8"]
     title: "Q235-ON8: Qwen3-235B-A22B on-policy, 64 GPUs, Megatron native PP4 x EP8 x DP16 + colocated ATOM TP8 x 8"
