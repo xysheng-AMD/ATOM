@@ -57,6 +57,7 @@ def worker(monkeypatch):
     }
     w._peak_carry_alloc = 0.0
     w._peak_carry_reserved = 0.0
+    w.world_size = 4
     return w
 
 
@@ -94,3 +95,24 @@ def test_a_replicas_first_gpu_sends_to_that_replica(worker) -> None:
 
     [kwargs] = _Sender.built
     assert kwargs["zmq_handle"].endswith("-replica-1-rank-0.sock")
+
+
+@pytest.mark.parametrize("rank", [1, 2])
+def test_the_export_is_read_by_the_replicas_first_ranks_only(worker, rank) -> None:
+    """The PP export may skip groups without a sender, and only during the sync."""
+    seen = []
+    engine = SimpleNamespace(export_consumer_ranks=None)
+
+    def get_per_tensor_param(*_a, **_kw):
+        seen.append(engine.export_consumer_ranks)
+        return [("model.norm.weight", torch.zeros(4, dtype=torch.bfloat16))], None
+
+    engine.get_per_tensor_param = get_per_tensor_param
+    worker.rank = rank
+    worker._engine = engine
+
+    worker.update_weights_ipc_send()
+
+    # TP2 replicas over 4 actors: ranks 0 and 2 send.
+    assert seen == [frozenset({0, 2})]
+    assert engine.export_consumer_ranks is None

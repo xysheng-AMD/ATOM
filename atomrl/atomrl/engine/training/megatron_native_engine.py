@@ -1712,6 +1712,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 _prefetch,
             )
             return
+        consumers = getattr(self, "export_consumer_ranks", None)
+        if consumers is not None and not any(
+            dist.get_global_rank(pp_group, i) in consumers for i in range(pp)
+        ):
+            # Nobody in this PP group reads the export, so each stage stays
+            # where it is. Its gathers still run: they are TP / EP collectives
+            # that the consuming ranks of the same stage wait on.
+            yield from own
+            return
         for src in range(pp):
             src_global = dist.get_global_rank(pp_group, src)
             if src != pp_rank:

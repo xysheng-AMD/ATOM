@@ -1727,7 +1727,15 @@ class AtomActorWorker(BaseWorker):
             )
         return largest
 
-    def update_weights_ipc_send(
+    def update_weights_ipc_send(self, **kwargs) -> dict[str, float]:
+        """``_update_weights_ipc_send``, leaving the engine's export as it was."""
+        try:
+            return self._update_weights_ipc_send(**kwargs)
+        finally:
+            if self._engine is not None:
+                self._engine.export_consumer_ranks = None
+
+    def _update_weights_ipc_send(
         self,
         bucket_size_mb: int = 512,
         use_shm: bool = False,
@@ -1832,6 +1840,12 @@ class AtomActorWorker(BaseWorker):
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
+        world = int(getattr(self, "world_size", 0) or 0)
+        if is_atom and world:
+            # Only each replica's first rank sends (below), so a pipeline-parallel
+            # export need not copy every stage to the other ranks: 437.9 GiB to
+            # each of 32 ranks for Qwen3-235B at PP4 with ATOM TP8 x 4.
+            self._engine.export_consumer_ranks = frozenset(range(0, world, rollout_tp))
         params, _ = self._engine.get_per_tensor_param(stack_experts=stack_experts)
         gather_s = 0.0
 
