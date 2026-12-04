@@ -1,4 +1,4 @@
-"""load_weights_via_ipc copies each bucket to every GPU of the engine at once."""
+"""load_weights_via_ipc passes each bucket along the engine's GPUs."""
 
 import contextlib
 
@@ -61,23 +61,26 @@ class _Buffer:
         self.copy_streams = []
 
     def __getitem__(self, index):
-        return _Slice(self, index)
+        return _Slice(self, self.data[index])
 
 
 class _Slice:
-    def __init__(self, buffer, index):
+    def __init__(self, buffer, data):
         self.buffer = buffer
-        self.index = index
+        self.data = data
         self.device = buffer.device
 
+    def __getitem__(self, index):
+        return _Slice(self.buffer, self.data[index])
+
     def numel(self):
-        return self.buffer.data[self.index].numel()
+        return self.data.numel()
 
     def copy_(self, src, non_blocking=False):
         if isinstance(src, _Slice):
-            src = src.buffer.data[src.index]
+            src = src.data
         self.buffer.copy_streams.append(self.buffer.cuda.current)
-        self.buffer.data[self.index].copy_(src)
+        self.data.copy_(src)
         return self
 
 
@@ -182,24 +185,37 @@ def test_every_gpu_gets_the_packed_bucket(cuda):
             assert torch.equal(got, want)
 
 
-def test_the_copies_to_the_gpus_run_on_their_own_streams(cuda):
-    """One stream for all of them would run the peer copies one after another."""
+def test_each_gpu_takes_the_bucket_from_the_one_before(cuda):
+    """Copies all leaving GPU 0 share its few copy engines and run nearly serially."""
     core_mgr = _CoreManager(cuda.buffers)
 
     weight_sync.load_weights_via_ipc(
         core_mgr, iter(_weights()), bucket_size_mb=1, num_gpus=NUM_GPUS
     )
 
-    source = torch.device("cuda:0")
-    packing = cuda.current_stream(source)
+    packing = cuda.current_stream(torch.device("cuda:0"))
     gpu_buffers = cuda.buffers[-NUM_GPUS:]
     assert [b.device.index for b in gpu_buffers] == list(range(NUM_GPUS))
-    streams = [b.copy_streams for b in gpu_buffers]
-    assert all(len(s) == 2 for s in streams), "one copy per bucket per GPU"
+    assert all(len(b.copy_streams) == 2 for b in gpu_buffers), "a chunk a bucket"
     for bucket in range(2):
-        per_gpu = [s[bucket] for s in streams]
-        assert all(s is not None for s in per_gpu)
-        assert len({id(s) for s in per_gpu}) == NUM_GPUS
-        for stream in per_gpu:
-            assert stream.device == source
-            assert stream.waited[bucket].recorded_on is packing
+        streams = [b.copy_streams[bucket] for b in gpu_buffers]
+        assert all(s is not None for s in streams)
+        assert streams[0].device == torch.device("cuda:0")
+        assert any(e.recorded_on is packing for e in streams[0].waited)
+        for k in range(1, NUM_GPUS):
+            assert streams[k].device == torch.device(f"cuda:{k - 1}")
+        for k in range(2, NUM_GPUS):
+            assert any(e.recorded_on is streams[k - 1] for e in streams[k].waited)
+
+
+def test_a_bucket_goes_along_in_chunks(cuda):
+    src = _Buffer(cuda, 3000, "cuda:0")
+    src.data.copy_(torch.randint(0, 255, (3000,), dtype=torch.uint8))
+    dsts = {i: _Buffer(cuda, 4096, f"cuda:{i}") for i in range(NUM_GPUS)}
+    streams = {i: _Stream(f"cuda:{i}") for i in range(NUM_GPUS)}
+
+    weight_sync._relay_to_every_gpu(src[:3000], dsts, streams, chunk_bytes=1024)
+
+    for dst in dsts.values():
+        assert torch.equal(dst.data[:3000], src.data)
+        assert len(dst.copy_streams) == 3

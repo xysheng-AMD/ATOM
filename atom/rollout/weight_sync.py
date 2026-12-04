@@ -51,26 +51,39 @@ def rebuild_ipc_handle(
     return func(*list_args)
 
 
-def _copy_to_every_gpu(
+def _relay_to_every_gpu(
     src: torch.Tensor,
     dsts: dict[int, torch.Tensor],
     streams: dict[int, "torch.cuda.Stream"],
+    chunk_bytes: int = 128 << 20,
 ) -> None:
-    """Copy one packed bucket into every GPU's buffer and wait for all of them.
+    """Copy one packed bucket into every GPU's buffer along a chain of GPUs.
 
-    A copy between two GPUs runs on the current stream of the source device, so
-    copies issued on one stream run one after another. Each destination gets its
-    own stream on the source device instead, and the copies overlap across the
-    GPU links.
+    Each GPU passes a chunk on to the next as soon as it has it. A copy between
+    GPUs runs on the source device's stream and engines, so every hop of the
+    chain copies at once on a different GPU; copies all leaving the first GPU
+    share its few copy engines. ``streams`` has one stream on each GPU.
     """
     n = src.numel()
+    first = src.device.index
+    chain = [first] + [i for i in dsts if i != first]
     ready = torch.cuda.Event()
     ready.record(torch.cuda.current_stream(src.device))
-    for i, dst in dsts.items():
-        stream = streams[i]
-        stream.wait_event(ready)
-        with torch.cuda.stream(stream):
-            dst[:n].copy_(src, non_blocking=True)
+    streams[first].wait_event(ready)
+    prev_buf, prev_done = src, None
+    for i in chain:
+        stream = streams[prev_buf.device.index]
+        done = []
+        for c, start in enumerate(range(0, n, chunk_bytes)):
+            end = min(start + chunk_bytes, n)
+            if prev_done is not None:
+                stream.wait_event(prev_done[c])
+            with torch.cuda.stream(stream):
+                dsts[i][start:end].copy_(prev_buf[start:end], non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(stream)
+            done.append(event)
+        prev_buf, prev_done = dsts[i], done
     for stream in streams.values():
         stream.synchronize()
     for i in dsts:
@@ -268,7 +281,7 @@ def load_weights_via_ipc(
             buf = torch.empty(bucket_size, dtype=torch.uint8, device=f"cuda:{i}")
             per_gpu_buffers[i] = buf
             per_gpu_ipc_handles[i] = reduce_tensor(buf)
-            copy_streams[i] = torch.cuda.Stream(device=device)
+            copy_streams[i] = torch.cuda.Stream(device=f"cuda:{i}")
         logger.info(
             f"load_weights_via_ipc: allocated {num_gpus} per-GPU IPC "
             f"buffers ({bucket_size / (1 << 20):.1f} MiB each)"
@@ -298,7 +311,7 @@ def load_weights_via_ipc(
                 torch.cuda.synchronize(device)
                 started = True
                 if use_per_gpu:
-                    _copy_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
+                    _relay_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                     core_mgr.broadcast_utility_command_sync(
                         "update_weights_ipc",
                         ipc_handle=None,
@@ -341,7 +354,7 @@ def load_weights_via_ipc(
             torch.cuda.synchronize(device)
             started = True
             if use_per_gpu:
-                _copy_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
+                _relay_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                 core_mgr.broadcast_utility_command_sync(
                     "update_weights_ipc",
                     ipc_handle=None,
