@@ -565,10 +565,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
         from atomrl.engine.training.megatron_te_gemm_compat import (
             install as install_te_gemm_compat,
         )
+        from atomrl.engine.training.te_grouped_fp8_quant import (
+            install as install_grouped_fp8_quant,
+        )
 
         # No-op unless megatron-core and TransformerEngine disagree about the
         # general_gemm signature, which the MoE router path would otherwise hit.
         install_te_gemm_compat()
+        install_grouped_fp8_quant()
 
         ec = self.engine_config
         tp = int(ec.get("tensor_model_parallel_size", 1))
