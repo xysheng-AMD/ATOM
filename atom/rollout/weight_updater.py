@@ -1530,6 +1530,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 prepare=copy,
             )
         finally:
+            # The caller writes its next bucket into this buffer as soon as every
+            # rank has returned, and the copies out of it are asynchronous.
+            _synchronize(self.device)
             # The mapping is held for the whole sync, and released at its end.
             if is_last:
                 self._ipc_buffer = None
