@@ -180,7 +180,9 @@ class MemoryManagerMixin:
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
 
     def clear_kv_cache(self) -> bool:
-        kv = self.kv_cache
+        # Absent where every builder allocates its own pool (DeepSeek-V4.1):
+        # the runner then has no shared one to set.
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is None:
