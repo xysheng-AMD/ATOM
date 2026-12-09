@@ -23,6 +23,7 @@ import torch.profiler as torch_profiler
 import tqdm
 from aiter import destroy_dist_env
 from aiter.dist.parallel_state import (
+    GraphCaptureContext,
     get_dp_group,
     get_pp_group,
     get_tp_group,
@@ -5127,6 +5128,34 @@ class ModelRunner:
             return True
         return False
 
+    @contextmanager
+    def _graph_capture(self):
+        """aiter's `graph_capture`, on the same stream every time where the
+        runner pins it (`_pin_capture_stream`, a rollout runner that guards its
+        recaptures). aiter's own takes a fresh stream at each capture, and what is
+        kept per stream -- torch's BLAS workspaces, RCCL's state -- piled up at
+        every recapture after a rollout sleep: 0.15 GiB a recapture on
+        DeepSeek-V4.1 sliceB at TP8."""
+        if not torch.cuda.is_available() or not getattr(
+            self, "_pin_capture_stream", False
+        ):
+            with graph_capture() as context:
+                yield context
+            return
+        stream = getattr(self, "_capture_stream", None)
+        if stream is None:
+            stream = self._capture_stream = torch.cuda.Stream()
+        tp = get_tp_group()
+        unbound = type(tp).graph_capture
+        tp.graph_capture = lambda context=None: unbound(
+            tp, context or GraphCaptureContext(stream)
+        )
+        try:
+            with graph_capture() as context:
+                yield context
+        finally:
+            del tp.graph_capture
+
     @torch.inference_mode()
     def capture_cudagraph(self):
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
@@ -5316,7 +5345,7 @@ class ModelRunner:
         with retain_eager_cache(cache_primed):
             with (
                 pause_gc(),
-                graph_capture(),
+                self._graph_capture(),
                 self.capture_profiler as prof,
             ):
                 for max_q_len in q_buckets:

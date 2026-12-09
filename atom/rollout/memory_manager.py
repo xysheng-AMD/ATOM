@@ -3,6 +3,7 @@
 
 import logging
 import os
+import time
 
 import torch
 
@@ -51,6 +52,21 @@ def sleep_keeps_memory_resident(runner) -> bool:
     )
 
 
+def guards_recaptures(config) -> bool:
+    """Whether a rollout runner guards its recaptures after a sleep against what
+    they leave on the device: one capture stream, RCCL's MSCCL off, and torch's
+    BLAS workspaces and custom all-reduce's graph buffers freed with the graphs.
+    On DeepSeek-V4.1, where each of those leaks was measured; any other model
+    recaptures as before."""
+    hf = getattr(config, "hf_config", None)
+    if hf is None:
+        return False
+    from atom.utils import get_hf_text_config
+    from atom.utils.selector import Family, attn_family
+
+    return attn_family(get_hf_text_config(hf)) is Family.CSA2
+
+
 def release_cudagraphs(runner) -> None:
     """Drop every captured graph *runner* holds, and mark them for recapture.
 
@@ -81,7 +97,84 @@ def release_cudagraphs(runner) -> None:
     # is how the recapture came to be skipped there along with the release.
     runner._graphs_released_for_sleep = True
     logger.info(f"{runner.label}: CUDA graphs released for sleep")
+    if guards_recaptures(getattr(runner, "config", None)):
+        _clear_blas_workspaces()
+        _close_graph_buffer_handles()
     _warn_if_recapture_will_fault(runner)
+
+
+def _tp_device_communicator():
+    """The TP group's device communicator, or None."""
+    try:
+        from aiter.dist.parallel_state import get_tp_group
+
+        group = get_tp_group()
+    except (ImportError, AssertionError):
+        return None
+    return getattr(group, "device_communicator", None)
+
+
+def _close_graph_buffer_handles() -> None:
+    """Close the IPC handles custom all-reduce opened for the released graphs.
+
+    Each capture opens the peers' graph buffers, and a peer's open handle keeps
+    a buffer allocated after its owner frees it, recapture after recapture:
+    0.18 GiB each on DeepSeek-V4.1 at TP8 with decode graphs to 64, 1.97 GiB at
+    TP4 with decode graphs to 512 and prefill token graphs. An aiter that can
+    close them alone offers `release_graph_buffers`. Otherwise only closing the
+    communicator closes them, so it is closed and built again -- a collective,
+    which every TP rank reaches here at once."""
+    comm = _tp_device_communicator()
+    old = getattr(comm, "ca_comm", None)
+    if old is None or getattr(old, "disabled", True):
+        return
+    release = getattr(old, "release_graph_buffers", None)
+    if release is not None:
+        release()
+        return
+    start = time.perf_counter()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    old.close()
+    new = type(old)(group=comm.cpu_group, device=comm.device)
+    for holder in _communicators_holding(old, _aiter_groups()) + [comm]:
+        holder.ca_comm = new
+    logger.info(
+        f"custom all-reduce rebuilt to close its graph buffers' IPC handles "
+        f"in {time.perf_counter() - start:.2f} s"
+    )
+
+
+def _aiter_groups() -> list:
+    """Every live aiter process group."""
+    try:
+        from aiter.dist import parallel_state
+    except ImportError:
+        return []
+    groups = (ref() for ref in list(getattr(parallel_state, "_groups", {}).values()))
+    return [group for group in groups if group is not None]
+
+
+def _communicators_holding(ca, groups) -> list:
+    """The device communicators of *groups* that hold *ca*: a group built with
+    `reuse_from` shares its source's. Looked up through the groups, not the
+    garbage collector: ATOM freezes it after start-up, and the referrers of a
+    frozen object are out of its sight."""
+    comms = (getattr(group, "device_communicator", None) for group in groups)
+    return [comm for comm in comms if getattr(comm, "ca_comm", None) is ca]
+
+
+def _clear_blas_workspaces() -> None:
+    """Free the cuBLAS / hipBLASLt workspaces torch keeps: one for every stream a
+    GEMM ran on, never freed, 76 MiB each on MI355X. A sleep hands that memory
+    back with the graphs; the next GEMM on a stream allocates its workspace
+    again."""
+    clear = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    if clear is None:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    clear()
 
 
 def _release_draft_graphs(runner) -> bool:
@@ -180,7 +273,9 @@ class MemoryManagerMixin:
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
 
     def clear_kv_cache(self) -> bool:
-        kv = self.kv_cache
+        # Absent where every builder allocates its own pool (DeepSeek-V4.1):
+        # the runner then has no shared one to set.
+        kv = getattr(self, "kv_cache", None)
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is None:
