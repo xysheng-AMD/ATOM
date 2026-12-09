@@ -15,6 +15,7 @@ from atom.model_loader.weight_names import (
     shared_expert_slot_name,
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
+from atom.model_ops.lora import LoRAFactor
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
@@ -283,6 +284,15 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     found.append(shard_id)
             shards = self._cached_packed_shards[atom_name] = tuple(found)
         return shards
+
+    def _names_an_adapter(self, name: str, param_to_module: dict) -> bool:
+        """Whether *name* resolves to an adapter factor, directly or as one
+        shard of a factor a packed projection's checkpoint parts share."""
+        entry = param_to_module.get(name)
+        if entry is None:
+            resolved = self._resolve_packed_name(name, param_to_module)
+            entry = None if resolved is None else param_to_module[resolved[0]]
+        return entry is not None and isinstance(entry[0], LoRAFactor)
 
     def _names_a_shard_of_itself(self, name: str, param_to_module: dict) -> bool:
         resolved = self._resolve_packed_name(name, param_to_module)
@@ -1183,12 +1193,18 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         param_to_module = self._get_param_to_module_mapping()
         named_tensors = list(named_tensors)
         with _refused_if_it_raises(self.label):
+            adapters_only = self._syncs_adapters_only()
             for name, _ in named_tensors:
                 if name not in param_to_module and name.endswith("weight_scale_inv"):
                     raise ValueError(
                         f"{name} is the scale of a prequantised weight, which "
                         f"this model has no parameter for; send the weights "
                         f"unquantised, and ATOM requantises them"
+                    )
+                if adapters_only and not self._names_an_adapter(name, param_to_module):
+                    raise ValueError(
+                        f"{name} is no LoRA adapter of this model, which takes "
+                        f"its adapters alone in a sync: the base stays as loaded"
                     )
                 sync.take(name)
 
@@ -1392,8 +1408,16 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """The parameters the checkpoint wrote at load, the ones a trainer's
         checkpoint holds: one ATOM builds or derives itself is no trainer's to
         send. Every parameter if no checkpoint was read, as under a dummy load
-        or weights imported from another engine."""
+        or weights imported from another engine. A model that carries adapters
+        is synced through them alone, so its adapters."""
         model = self._sync_target_model()
+        if self._syncs_adapters_only():
+            return {
+                f"{prefix}.{name}": param
+                for prefix, module in model.named_modules()
+                if isinstance(module, LoRAFactor)
+                for name, param in module.named_parameters(recurse=False)
+            }
         loaded = self._checkpoint_param_names
         if loaded is None:
             return dict(model.named_parameters())

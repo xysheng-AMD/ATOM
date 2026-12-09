@@ -7,6 +7,7 @@ formats a reload can rewrite."""
 
 import torch
 
+from atom.model_ops.lora import carries_adapters
 from atom.rollout.weight_sync_record import is_calibrated
 
 
@@ -111,10 +112,22 @@ class ReloadPolicyMixin:
                 unreloadable.append(f"{prefix}.{name}" if prefix else name)
         return unreloadable
 
+    def _syncs_adapters_only(self) -> bool:
+        """Whether this model carries LoRA adapters, which a sync then writes
+        alone: the base stays as loaded, in whatever format it has."""
+        model = self._sync_target_model()
+        # Asked on every batch of a sync, so the module walk is done once per
+        # model, keyed on it as `_get_param_to_module_mapping` is.
+        if getattr(self, "_adapters_only_of", (None,))[0] is not model:
+            self._adapters_only_of = (model, carries_adapters(model))
+        return self._adapters_only_of[1]
+
     def _reload_refusal(self) -> str | None:
         """Why this model's weights cannot be reloaded in place, if they cannot.
 
-        Asked before any sync writes, whatever carries it.
+        Asked before any sync writes, whatever carries it. A model that carries
+        adapters is synced through them alone, which write themselves; what
+        the base holds, or how its experts are placed, is no sync's to change.
         """
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
@@ -124,6 +137,8 @@ class ReloadPolicyMixin:
                 f"tensor by it as by a TP rank, so some workers would load "
                 f"another rank's shard"
             )
+        if self._syncs_adapters_only():
+            return None
         model = self._sync_target_model()
         if self.attn_family.is_mla:
             return (

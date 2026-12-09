@@ -6,6 +6,7 @@ import os
 
 import torch
 
+from atom.model_ops.lora import carries_adapters
 from atom.utils.forward_context import set_kv_cache_data
 from atom.utils.graph_holders import release_registered_graphs
 
@@ -247,6 +248,14 @@ class MemoryManagerMixin:
                 f"resident (Config.sleep_keeps_memory_resident)"
             )
             return
+        if carries_adapters(self.model):
+            raise RuntimeError(
+                f"{self.label}: sleep would discard the weights, and a weight "
+                f"sync of a model with LoRA adapters writes the adapters alone, "
+                f"so the base would never come back. Keep the weights resident "
+                f"(Config.sleep_keeps_memory_resident, with CUDA graphs) or "
+                f"release only the KV cache."
+            )
         # Release CUDA graphs first — they hold references to weight memory
         # and prevent freeing GPU memory.
         release_cudagraphs(self)

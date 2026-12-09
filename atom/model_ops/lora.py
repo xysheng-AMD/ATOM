@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Static LoRA adapters beside a linear's base weights.
+
+A linear that carries an adapter holds two `LoRAFactor` submodules, ``lora_A``
+[rank, in] and ``lora_B`` [out, rank] as this rank holds them, and a float
+``lora_scale``. Its output gains ``lora_scale * (x Aᵀ) Bᵀ`` (`add_lora`), read
+off the input its GEMM is handed: ``x``, or an MXFP8 pair dequantized. ATOM's
+linears add it in their forward, before a row-parallel one's all-reduce; a
+projection that runs its own GEMM over the weight calls `add_lora` or
+`add_grouped_lora` itself. The base weights are left as loaded, in whatever
+format they have.
+
+The factors are BF16, allocated once and zero, so an adapted model computes
+what its checkpoint does until a weight sync writes them, and a captured graph
+keeps their addresses. A trainer sends each factor whole under
+``<projection>.lora_A.weight`` / ``.lora_B.weight``; the factor writes this
+rank's part of it (`LoRAFactor.sync_weight`), where its `Placement` says.
+
+Kept free of AITER so the factors and their arithmetic can be unit-tested on
+a CPU.
+"""
+
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where one tensor a trainer sends lands in a factor.
+
+    ``sent`` is its whole shape. Along ``split`` (a dim, or None for a tensor
+    every rank holds whole) the ``ranks`` TP ranks hold equal consecutive
+    pieces of it; rank ``rank`` writes its piece at row ``row``, column
+    ``col`` of the factor. Whatever of the factor no placement covers stays
+    zero: the padding of a padded shard, the off-diagonal blocks of a factor
+    two projections share.
+    """
+
+    sent: tuple[int, int]
+    row: int = 0
+    col: int = 0
+    split: int | None = None
+    rank: int = 0
+    ranks: int = 1
+
+    def piece(self, tensor: torch.Tensor) -> torch.Tensor:
+        """This rank's piece of ``tensor``, a whole sent tensor."""
+        if tuple(tensor.shape) != tuple(self.sent):
+            raise ValueError(
+                f"expected a {tuple(self.sent)} adapter tensor, got "
+                f"{tuple(tensor.shape)}"
+            )
+        if self.split is None:
+            return tensor
+        size = self.sent[self.split] // self.ranks
+        return tensor.narrow(self.split, self.rank * size, size)
+
+
+class LoRAFactor(nn.Module):
+    """One factor of a linear's adapter, as this rank holds it.
+
+    ``placements`` maps the shard id a sync names it with (None for a factor
+    one projection owns; a packed projection's index for one it shares) to
+    where that tensor lands.
+    """
+
+    def __init__(
+        self, rows: int, cols: int, placements: dict, dtype=torch.bfloat16
+    ) -> None:
+        super().__init__()
+        for shard_id, placement in placements.items():
+            piece = list(placement.sent)
+            if placement.split is not None:
+                if piece[placement.split] % placement.ranks:
+                    raise ValueError(
+                        f"a {tuple(placement.sent)} adapter tensor does not split "
+                        f"over {placement.ranks} ranks along dim {placement.split}"
+                    )
+                piece[placement.split] //= placement.ranks
+            if placement.row + piece[0] > rows or placement.col + piece[1] > cols:
+                raise ValueError(
+                    f"shard {shard_id!r} of a ({rows}, {cols}) adapter factor "
+                    f"overruns it"
+                )
+        # Never trained here, whatever ATOM_REQUIRES_GRAD says of base weights.
+        self.weight = nn.Parameter(
+            torch.zeros(rows, cols, dtype=dtype), requires_grad=False
+        )
+        self.placements = dict(placements)
+
+    def sync_weight(self, param_name: str, tensor: torch.Tensor, shard_id=None) -> bool:
+        """Write this rank's part of a sent factor in place (`WeightUpdaterMixin`
+        waits for the factor's readers before a module writes)."""
+        placement = self.placements.get(shard_id)
+        if param_name != "weight" or placement is None:
+            raise ValueError(
+                f"an adapter factor takes 'weight' with a shard id in "
+                f"{sorted(self.placements, key=str)}, not {param_name!r} "
+                f"shard {shard_id!r}"
+            )
+        piece = placement.piece(tensor)
+        rows, cols = piece.shape
+        self.weight.data[
+            placement.row : placement.row + rows, placement.col : placement.col + cols
+        ].copy_(piece)
+        return True
+
+
+def attach_lora(linear: nn.Module, lora_a: LoRAFactor, lora_b: LoRAFactor, scale):
+    """Give ``linear`` an adapter: ``lora_A``, ``lora_B`` and ``lora_scale``."""
+    if lora_a.weight.shape[0] != lora_b.weight.shape[1]:
+        raise ValueError(
+            f"adapter factors disagree on the rank: A {tuple(lora_a.weight.shape)}, "
+            f"B {tuple(lora_b.weight.shape)}"
+        )
+    linear.lora_A = lora_a
+    linear.lora_B = lora_b
+    linear.lora_scale = float(scale)
+
+
+def carries_adapters(model: nn.Module) -> bool:
+    """Whether any module of ``model`` is an adapter factor."""
+    return any(isinstance(m, LoRAFactor) for m in model.modules())
+
+
+def has_adapter(linear) -> bool:
+    """Whether ``linear`` carries an adapter (`attach_lora`)."""
+    return isinstance(getattr(linear, "lora_A", None), LoRAFactor)
+
+
+def dequantize_mxfp8(
+    x: torch.Tensor, scale: torch.Tensor, dtype=torch.bfloat16
+) -> torch.Tensor:
+    """An MXFP8 pair as a ``dtype`` tensor: E4M3 ``x`` [..., K] times its E8M0
+    ``scale`` [..., K / 32] (E8M0 or its bytes as uint8), one per 32 columns,
+    as a group32 GEMM reads it. Exact in BF16: an E4M3 value times a power of
+    two."""
+    if (
+        scale.element_size() != 1
+        or scale.shape[:-1] != x.shape[:-1]
+        or scale.shape[-1] * 32 != x.shape[-1]
+    ):
+        raise ValueError(
+            f"a {scale.dtype} scale {tuple(scale.shape)} is no MXFP8 scale of "
+            f"the values {tuple(x.shape)}: one E8M0 byte per 32 columns"
+        )
+    exponent = scale.view(torch.uint8).to(torch.float32) - 127.0
+    blocks = x.to(torch.float32).unflatten(-1, (-1, 32))
+    return (blocks * torch.exp2(exponent).unsqueeze(-1)).flatten(-2).to(dtype)
+
+
+def _adapter_input(x, x_scale, dtype):
+    return x if x_scale is None else dequantize_mxfp8(x, x_scale, dtype)
+
+
+def add_lora(linear: nn.Module, out: torch.Tensor, x, x_scale=None) -> torch.Tensor:
+    """``out``, ``linear``'s output for ``x``, plus ``linear``'s adapter
+    ``lora_scale * (x Aᵀ) Bᵀ``; ``out`` as it is where ``linear`` has none.
+
+    ``x_scale`` makes ``(x, x_scale)`` the MXFP8 pair the GEMM was handed. A
+    row-parallel ``linear`` holds its rank's columns of ``A``, so this adds
+    the rank's partial product, which the reduction of ``out`` sums.
+    """
+    if not has_adapter(linear):
+        return out
+    x = _adapter_input(x, x_scale, out.dtype)
+    shrunk = x.reshape(-1, x.shape[-1]) @ linear.lora_A.weight.t()
+    flat = out.reshape(-1, out.shape[-1])
+    flat.addmm_(shrunk, linear.lora_B.weight.t(), alpha=linear.lora_scale)
+    return flat.view(out.shape)
+
+
+def add_grouped_lora(
+    linear: nn.Module, out: torch.Tensor, x, x_scale=None
+) -> torch.Tensor:
+    """`add_lora` for a grouped projection: group g of ``x`` [..., groups, K]
+    goes through rows [g * N, (g + 1) * N) of the weight into ``out``
+    [..., groups, N], so its adapter shares ``A`` and takes those rows of
+    ``B``; ``out`` is added to in place."""
+    if not has_adapter(linear):
+        return out
+    x = _adapter_input(x, x_scale, out.dtype)
+    shrunk = x @ linear.lora_A.weight.t()
+    b = linear.lora_B.weight.view(out.shape[-2], out.shape[-1], -1)
+    out.add_(torch.einsum("...gr,gnr->...gn", shrunk, b), alpha=linear.lora_scale)
+    return out
