@@ -178,6 +178,8 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
         ),
         ({"hf_config": _hf_with("expert_dtype", "bf16")}, "bf16 routed experts"),
         ({"enable_return_routed_experts": True}, "routed experts are returned"),
+        # the kernels compute the adapted projections without their adapters
+        ({"lora_config": SimpleNamespace(rank=16, alpha=32)}, "LoRA adapters"),
     ],
 )
 def test_unsupported_deployment_is_refused(native, overrides, reason):

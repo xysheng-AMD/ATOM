@@ -102,6 +102,9 @@ def config_refusal(atom_config) -> str | None:
             not getattr(atom_config, "enable_return_routed_experts", False),
             "routed experts are returned",
         ),
+        # the kernels compute the adapted projections from the base weights
+        # alone, never reading an adapter
+        (getattr(atom_config, "lora_config", None) is None, "LoRA adapters"),
         (
             atom_config.kv_cache_dtype in ("bf16", "fp8"),
             f"kv cache {atom_config.kv_cache_dtype}",
