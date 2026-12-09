@@ -27,6 +27,13 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+try:
+    from atom.model_ops.lora_kernels import RANKS as KERNEL_RANKS
+    from atom.model_ops.lora_kernels import lora_apply
+except ImportError:  # no Triton: adapters run through torch
+    KERNEL_RANKS = ()
+    lora_apply = None
+
 
 @dataclass(frozen=True)
 class Placement:
@@ -153,8 +160,30 @@ def dequantize_mxfp8(
     return (blocks * torch.exp2(exponent).unsqueeze(-1)).flatten(-2).to(dtype)
 
 
-def _adapter_input(x, x_scale, dtype):
-    return x if x_scale is None else dequantize_mxfp8(x, x_scale, dtype)
+def _on_gpu(linear, out, x, x_scale, groups=1) -> bool:
+    """Apply ``linear``'s adapter to ``out`` [rows, N] in place with the GPU
+    kernels (`lora_kernels.lora_apply`); False where they do not take it."""
+    return (
+        lora_apply is not None
+        and x.is_cuda
+        and lora_apply(
+            x,
+            x_scale,
+            linear.lora_A.weight,
+            linear.lora_B.weight,
+            out,
+            linear.lora_scale,
+            groups,
+        )
+    )
+
+
+def _shrink(x, x_scale, a, dtype) -> torch.Tensor:
+    """``x Aᵀ`` [rows of x's leading dims, rank] in ``dtype``, an MXFP8 pair
+    dequantized first."""
+    if x_scale is not None:
+        x = dequantize_mxfp8(x, x_scale, dtype)
+    return x.reshape(-1, x.shape[-1]) @ a.t()
 
 
 def add_lora(linear: nn.Module, out: torch.Tensor, x, x_scale=None) -> torch.Tensor:
@@ -167,10 +196,10 @@ def add_lora(linear: nn.Module, out: torch.Tensor, x, x_scale=None) -> torch.Ten
     """
     if not has_adapter(linear):
         return out
-    x = _adapter_input(x, x_scale, out.dtype)
-    shrunk = x.reshape(-1, x.shape[-1]) @ linear.lora_A.weight.t()
     flat = out.reshape(-1, out.shape[-1])
-    flat.addmm_(shrunk, linear.lora_B.weight.t(), alpha=linear.lora_scale)
+    if not _on_gpu(linear, flat, x, x_scale):
+        shrunk = _shrink(x, x_scale, linear.lora_A.weight, out.dtype)
+        flat.addmm_(shrunk, linear.lora_B.weight.t(), alpha=linear.lora_scale)
     return flat.view(out.shape)
 
 
@@ -183,8 +212,11 @@ def add_grouped_lora(
     ``B``; ``out`` is added to in place."""
     if not has_adapter(linear):
         return out
-    x = _adapter_input(x, x_scale, out.dtype)
-    shrunk = x @ linear.lora_A.weight.t()
-    b = linear.lora_B.weight.view(out.shape[-2], out.shape[-1], -1)
+    groups, n = out.shape[-2:]
+    if out.is_contiguous() and _on_gpu(linear, out.view(-1, n), x, x_scale, groups):
+        return out
+    shrunk = _shrink(x, x_scale, linear.lora_A.weight, out.dtype)
+    shrunk = shrunk.view(*x.shape[:-1], -1)
+    b = linear.lora_B.weight.view(groups, n, -1)
     out.add_(torch.einsum("...gr,gnr->...gn", shrunk, b), alpha=linear.lora_scale)
     return out

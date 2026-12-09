@@ -73,6 +73,102 @@ def ranks(linear_modules):
         torch.set_default_device(None)
 
 
+@pytest.mark.parametrize("rows", [1, 7, 64, 300])
+@pytest.mark.parametrize("k", [320, 1280, 4096, 8192])
+@pytest.mark.parametrize("rank", [16, 32, 64, 128])
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_the_kernels_add_what_torch_adds(rows, k, rank, mxfp8):
+    """`lora_apply`, the two-launch adapter, against the torch path it replaces."""
+    from atom.model_ops.lora_kernels import lora_apply
+
+    x = _randn(rows, k, seed=21).bfloat16()
+    x, scale = quantize_fp8(x) if mxfp8 else (x, None)
+    a = (_randn(rank, k, seed=22) / k**0.5).bfloat16()
+    b = (_randn(256, rank, seed=23) * 0.01).bfloat16()
+    out = _randn(rows, 256, seed=24).bfloat16()
+    expected = out.float() + _delta(
+        x if scale is None else dequantize_mxfp8(x, scale), a, b
+    )
+    assert lora_apply(x, scale, a, b, out, SCALE)
+    _close(out, expected)
+
+
+@pytest.mark.parametrize("groups", [2, 8])
+def test_the_kernels_give_each_group_its_rows_of_b(groups):
+    from atom.model_ops.lora_kernels import lora_apply
+
+    x, scale = quantize_fp8(_randn(ROWS, groups, 4096, seed=25).bfloat16())
+    a = (_randn(RANK, 4096, seed=26) / 64).bfloat16()
+    b = (_randn(groups * O_RANK, RANK, seed=27) * 0.01).bfloat16()
+    out = _randn(ROWS, groups, O_RANK, seed=28).bfloat16()
+    deq = dequantize_mxfp8(x, scale)
+    expected = out.float() + torch.stack(
+        [_delta(deq[:, g], a, b[g * O_RANK : (g + 1) * O_RANK]) for g in range(groups)],
+        1,
+    )
+    assert lora_apply(x, scale, a, b, out.view(-1, O_RANK), SCALE, groups)
+    _close(out, expected)
+
+
+def test_a_zero_b_leaves_the_output_bit_for_bit_on_the_kernels():
+    from atom.model_ops.lora_kernels import lora_apply
+
+    x, scale = quantize_fp8(_randn(ROWS, HIDDEN, seed=29).bfloat16())
+    a = (_randn(RANK, HIDDEN, seed=30) / 70).bfloat16()
+    out = _randn(ROWS, 512, seed=31).bfloat16()
+    before = out.clone()
+    assert lora_apply(
+        x,
+        scale,
+        a,
+        torch.zeros(512, RANK, dtype=torch.bfloat16, device="cuda"),
+        out,
+        SCALE,
+    )
+    assert torch.equal(out.view(torch.int16), before.view(torch.int16))
+
+
+def test_a_rank_the_kernels_do_not_tile_is_computed_all_the_same():
+    from atom.model_ops.lora_kernels import lora_apply
+
+    values, scales = quantize_fp8(_randn(ROWS, Q_RANK, seed=32).bfloat16())
+    a = (_randn(8, Q_RANK, seed=33) / Q_RANK**0.5).bfloat16()
+    b = (_randn(64, 8, seed=34) * 0.01).bfloat16()
+    out = torch.zeros(ROWS, 64, dtype=torch.bfloat16, device="cuda")
+    assert not lora_apply(values, scales, a, b, out, SCALE)
+    linear = torch.nn.Module()
+    with torch.device("cuda"):
+        v41_lora.attach_lora(
+            linear, v41_lora._whole(8, Q_RANK), v41_lora._whole(64, 8), SCALE
+        )
+    _write(linear, a, b)
+    out = add_lora(linear, out, values, scales)
+    _close(out, _delta(dequantize_mxfp8(values, scales), a, b))
+
+
+def test_a_scale_that_is_not_e8m0_is_declined_by_the_kernels():
+    """A per-token FP32 scale [rows, 1] is four bytes a row, as many as an
+    E8M0 scale of 128 columns: the kernels must not read them as exponents.
+    They write nothing, and the torch path refuses the scale."""
+    from atom.model_ops.lora_kernels import lora_apply
+
+    values = _randn(8, 128, seed=35).to(torch.float8_e4m3fn)
+    scale = torch.ones(8, 1, device="cuda")
+    a = (_randn(RANK, 128, seed=36) / 12).bfloat16()
+    b = (_randn(64, RANK, seed=37) * 0.01).bfloat16()
+    out = torch.zeros(8, 64, dtype=torch.bfloat16, device="cuda")
+    assert not lora_apply(values, scale, a, b, out, SCALE)
+    assert not out.any()
+    linear = torch.nn.Module()
+    with torch.device("cuda"):
+        v41_lora.attach_lora(
+            linear, v41_lora._whole(RANK, 128), v41_lora._whole(64, RANK), SCALE
+        )
+    _write(linear, a, b)
+    with pytest.raises(ValueError, match="no MXFP8 scale"):
+        add_lora(linear, out, values, scale)
+
+
 @pytest.mark.parametrize("cls", ["ColumnParallelLinear", "RowParallelLinear"])
 def test_a_linear_adds_its_adapter_in_its_forward(ranks, cls):
     """What `Attention` and the shared expert call: the linear itself."""

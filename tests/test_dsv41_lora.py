@@ -439,6 +439,28 @@ def test_attention_only_targets_leave_the_shared_expert_alone():
     assert model.layers[0].ffn.experts._shared_in_expert is shared
 
 
+def test_a_rank_the_kernels_do_not_take_is_warned_of_as_the_kernels_see_it(
+    monkeypatch,
+):
+    """`wqkv_a` and `gate_up` stack two adapters: their factors are twice the
+    rank, which is the rank the kernels are asked to take."""
+    monkeypatch.setattr(v41_lora, "KERNEL_RANKS", (16, 32, 64, 128))
+    logger = Mock()
+    monkeypatch.setattr(v41_lora, "logger", logger)
+    v41_lora.attach_adapters(_v41_model(), LoRAConfig(64, 64.0))
+    logger.warning.assert_not_called()
+    v41_lora.attach_adapters(_v41_model(), LoRAConfig(128, 128.0))
+    assert logger.warning.call_args.args[1] == "256"
+    logger.reset_mock()
+    attention = ("attn.wq_b", "attn.wo_a", "attn.wo_b")
+    v41_lora.attach_adapters(_v41_model(), LoRAConfig(128, 128.0, targets=attention))
+    logger.warning.assert_not_called()
+    # a pair alone: only its stacked factors exist
+    pair = ("attn.wq_a", "attn.wkv")
+    v41_lora.attach_adapters(_v41_model(), LoRAConfig(8, 8.0, targets=pair))
+    logger.warning.assert_not_called()
+
+
 def test_a_checkpoint_without_a_place_for_an_adapter_is_refused():
     with pytest.raises(ValueError, match="fused into its routed experts"):
         _adapted(_v41_model(shared=False))

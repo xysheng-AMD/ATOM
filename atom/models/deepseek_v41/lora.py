@@ -32,7 +32,7 @@ How each adapter follows its projection's TP layout:
 
 import logging
 
-from atom.model_ops.lora import LoRAFactor, Placement, attach_lora
+from atom.model_ops.lora import KERNEL_RANKS, LoRAFactor, Placement, attach_lora
 
 logger = logging.getLogger("atom")
 
@@ -206,3 +206,14 @@ def attach_adapters(model, lora_config) -> None:
         lora_config.scale,
         ", ".join(targets),
     )
+    # a fused pair's GEMM stacks both adapters: its factors are twice the rank
+    fused = {target for pair in FUSED_TARGETS for target in pair}
+    ranks = {lora_config.rank * (2 if t in fused else 1) for t in targets}
+    slow = sorted(ranks - set(KERNEL_RANKS))
+    if slow:
+        logger.warning(
+            "LoRA factors of rank %s run through torch, a launch per op; the GPU "
+            "kernels take ranks %s",
+            ", ".join(map(str, slow)),
+            ", ".join(map(str, KERNEL_RANKS)) or "none here (no Triton)",
+        )
