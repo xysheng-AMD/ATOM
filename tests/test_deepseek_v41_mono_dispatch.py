@@ -177,6 +177,7 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
             "FP4PTPC checkpoint's per-channel FP8 linears",
         ),
         ({"hf_config": _hf_with("expert_dtype", "bf16")}, "bf16 routed experts"),
+        ({"enable_return_routed_experts": True}, "routed experts are returned"),
     ],
 )
 def test_unsupported_deployment_is_refused(native, overrides, reason):

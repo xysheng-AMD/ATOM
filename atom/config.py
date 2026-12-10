@@ -2692,6 +2692,10 @@ class Config:
     # few ms a storage on a busy host) took 2.4-8 s of DeepSeek-V4.1's two-node sync. The
     # sender's memory a round mapped stays allocated until its handle closes.
     close_ipc_handles_in_background: bool = False
+    # Return each request's routed experts (`routed_experts` in its result):
+    # for every position the model ran, the experts each MoE layer chose, as an
+    # RL trainer replays them (atom/model_ops/routed_experts.py).
+    enable_return_routed_experts: bool = False
 
     # only use for plugin mode
     plugin_config: PluginConfig | None = None
@@ -3712,6 +3716,7 @@ class Config:
         self.state_rebuild = per_request_state.state_rebuild(self)
 
         self._validate_mixed_prefill_decode()
+        self._validate_routed_experts()
 
     def _check_kv_cache_dtype(self) -> None:
         """Validate FP4 support and report performance guidance before sizing."""
@@ -4049,6 +4054,41 @@ class Config:
             "Dynamic chunking disabled because %s; chunking stays fixed", reason
         )
         self.enable_dynamic_chunking = False
+
+    def _validate_routed_experts(self) -> None:
+        """Refuse what returned routed experts cannot cover: a position no
+        forward runs has no routing, and a placement they do not undo turns
+        the ids physical."""
+        if not self.enable_return_routed_experts:
+            return
+        refused = [
+            name
+            for name, used in (
+                (
+                    "prefix caching, which runs no forward over a cached prefix",
+                    self.enable_prefix_caching,
+                ),
+                (
+                    (
+                        "DeepSeek-V4.1 decoder SWA bounded replay, which runs a "
+                        "prompt's decoder over its last rows alone "
+                        "(--no-decoder-swa-bounded-replay)"
+                    ),
+                    self.min_final_prefill_rows > 0,
+                ),
+                ("speculative decoding", self.speculative_config is not None),
+                ("EPLB", self.eplb_enable or self.fake_eplb),
+                ("TBO", self.enable_tbo or self.enable_tbo_decode),
+                ("pipeline parallelism", self.pipeline_parallel_size > 1),
+                ("--enable-dp-attention", self.enable_dp_attention),
+                ("RapidServe", self.enable_rapidserve),
+            )
+            if used
+        ]
+        if refused:
+            raise ValueError(
+                "enable_return_routed_experts does not support " + "; ".join(refused)
+            )
 
     def _validate_mixed_prefill_decode(self) -> None:
         """Validate mixed batching capabilities before loading the model."""

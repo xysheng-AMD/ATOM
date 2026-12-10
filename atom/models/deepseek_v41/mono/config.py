@@ -97,6 +97,11 @@ def config_refusal(atom_config) -> str | None:
             getattr(hf, "expert_dtype", "fp4") == "fp4",
             f"{getattr(hf, 'expert_dtype', None)} routed experts",
         ),
+        # the mono MoE routes in its kernel and records no routed experts
+        (
+            not getattr(atom_config, "enable_return_routed_experts", False),
+            "routed experts are returned",
+        ),
         (
             atom_config.kv_cache_dtype in ("bf16", "fp8"),
             f"kv cache {atom_config.kv_cache_dtype}",

@@ -81,6 +81,10 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.routed_experts import (
+    record_routed_experts,
+    routed_experts_recorder,
+)
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
@@ -6124,14 +6128,20 @@ class FusedMoE(torch.nn.Module):
         """`(topk_weights, topk_ids, placed)`: the logical routes
         (`select_experts`), or, where `may_place` (no gather moves the rows
         before the experts) and the layer's `fused_route` takes the step, the
-        placed ones in its one launch."""
-        if may_place and self.fused_route is not None:
+        placed ones in its one launch. A recorded forward routes logically
+        (`routed_experts`): placed ids are physical."""
+        if (
+            may_place
+            and self.fused_route is not None
+            and routed_experts_recorder() is None
+        ):
             routes = self.fused_route(router_logits)
             if routes is not None:
                 return *routes, True
         topk_weights, topk_ids = self.quant_method.select_experts(
             self, hidden_states, router_logits
         )
+        record_routed_experts(self, topk_ids)
         return topk_weights, topk_ids, False
 
     def _run_experts(

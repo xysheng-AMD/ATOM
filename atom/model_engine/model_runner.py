@@ -142,6 +142,11 @@ from atom.model_ops.eplb import (
 from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.rejection_sampler import RejectionSampler
 from atom.model_ops.required_channel import DeviceChannel
+from atom.model_ops.routed_experts import (
+    RoutedExpertsRecorder,
+    routed_experts_recorder,
+    set_routed_experts_recorder,
+)
 from atom.model_ops.sampler import SAMPLER_EPS, sampler_from_config
 from atom.model_ops.verify_head import (
     ArgmaxVerifyHead,
@@ -1135,6 +1140,7 @@ class ModelRunner:
         from atom.model_ops.fused_moe.sp_mega_moe import initialize_sp_mega_moe
 
         self.sp_mega_moe = initialize_sp_mega_moe(self.model, config)
+        self._install_routed_experts_recorder()
 
         # Optional debug instrumentation; no-op when env vars unset.
         # See atom/utils/debug_helper/.
@@ -4586,6 +4592,7 @@ class ModelRunner:
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
+        self._queue_routed_experts(batch)
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).
         self._finish_pp_aux()
@@ -4646,13 +4653,15 @@ class ModelRunner:
                 # ids stay on device, as before.
                 flushed = self._take_prev_output()
                 if flushed is not None:
-                    return flushed
-            return ScheduledBatchOutput(
-                req_ids=list(batch.req_ids),
-                token_ids=[],
-                num_rejected=None,
-                num_bonus=None,
-                draft_token_ids=None,
+                    return self._with_routed_experts(flushed)
+            return self._with_routed_experts(
+                ScheduledBatchOutput(
+                    req_ids=list(batch.req_ids),
+                    token_ids=[],
+                    num_rejected=None,
+                    num_bonus=None,
+                    draft_token_ids=None,
+                )
             )
 
         fwd_output = self.postprocess(
@@ -4669,7 +4678,7 @@ class ModelRunner:
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
-        return fwd_output
+        return self._with_routed_experts(fwd_output)
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
         """The previous step's deferred output as a step result, or None when
@@ -4699,16 +4708,90 @@ class ModelRunner:
         while a request is held for it (`Scheduler.owes_output`). Local, no
         collective; an empty result when nothing is owed."""
         flushed = self._take_prev_output()
-        if flushed is not None:
-            return flushed
-        return ScheduledBatchOutput(
-            req_ids=[],
-            token_ids=[],
-            num_rejected=None,
-            num_bonus=None,
-            draft_token_ids=None,
-            is_deferred_out=self.tokenID_processor.is_deferred_out,
+        if flushed is None:
+            flushed = ScheduledBatchOutput(
+                req_ids=[],
+                token_ids=[],
+                num_rejected=None,
+                num_bonus=None,
+                draft_token_ids=None,
+                is_deferred_out=self.tokenID_processor.is_deferred_out,
+            )
+        # No later forward exists to wait behind.
+        return self._with_routed_experts(flushed, include_newest=True)
+
+    def _install_routed_experts_recorder(self) -> None:
+        """`Config.enable_return_routed_experts`: the recorder every MoE layer
+        writes its routing to, before any forward is warmed up or captured."""
+        self._routed_experts_pending: list = []
+        if not getattr(self.config, "enable_return_routed_experts", False):
+            set_routed_experts_recorder(None)
+            return
+        for prefix, module in self.model.named_modules():
+            if (
+                getattr(module, "_comm_fused_moe", None) is not None
+                or getattr(module, "sp_mega_moe", None) is not None
+            ):
+                raise ValueError(
+                    f"enable_return_routed_experts: {prefix} routes inside its "
+                    f"fused MoE kernel, which returns no routing"
+                )
+        hf = get_hf_text_config(self.config.hf_config)
+        set_routed_experts_recorder(
+            RoutedExpertsRecorder(
+                hf.num_hidden_layers,
+                hf.num_experts_per_tok,
+                self.config.max_num_batched_tokens,
+                self.device,
+            )
         )
+
+    def _queue_routed_experts(self, batch: ScheduledBatch) -> None:
+        """This forward's routed experts on their way to the host, with where
+        each request's rows start. Rank 0's output is the one the engine reads."""
+        recorder = routed_experts_recorder()
+        if recorder is None or batch.is_dummy_run or self.rank != 0:
+            return
+        counts = np.asarray(batch.num_scheduled_tokens, dtype=np.int64)
+        # The buffer is the next forward's to overwrite.
+        rows = recorder.rows[: int(counts.sum())].clone()
+        ready = torch.cuda.Event()
+        ready.record()
+        stream = self.tokenID_processor.async_copy_stream
+        with torch.cuda.stream(stream):
+            stream.wait_event(ready)
+            host = rows.to("cpu", non_blocking=True)
+            done = torch.cuda.Event()
+            done.record(stream)
+        starts = np.asarray(batch.context_lens[: len(counts)], dtype=np.int64) - counts
+        self._routed_experts_pending.append(
+            (done, host, rows, list(batch.req_ids), starts, counts)
+        )
+
+    def _with_routed_experts(
+        self, output: ScheduledBatchOutput, include_newest: bool | None = None
+    ) -> ScheduledBatchOutput:
+        """*output* with the routed experts of the forwards behind it, as
+        ``[(req_id, start, rows)]`` (rows ``[n, layers, top_k]`` int16, the
+        positions from ``start``). Deferred, a forward's tokens come back with
+        the next step, and so do its routed experts."""
+        pending = getattr(self, "_routed_experts_pending", None)
+        if not pending:
+            return output
+        if include_newest is None:
+            include_newest = not self.tokenID_processor.is_deferred_out
+        taken = len(pending) if include_newest else len(pending) - 1
+        routed = []
+        for done, host, _, req_ids, starts, counts in pending[:taken]:
+            done.synchronize()
+            # Off the pinned storage before the output queue (ScheduledBatchOutput).
+            array = host.numpy().copy()
+            ends = np.cumsum(counts)
+            for req_id, start, end, count in zip(req_ids, starts, ends, counts):
+                routed.append((req_id, int(start), array[end - count : end]))
+        del pending[:taken]
+        output.routed_experts = routed or None
+        return output
 
     @staticmethod
     def _is_pure_middle_chunk(batch) -> bool:
