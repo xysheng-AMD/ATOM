@@ -91,6 +91,12 @@ def config_refusal(atom_config) -> str | None:
     ) + [
         # the kernels read the native 32x32 FP8 dense weights
         (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
+        (not envs.ATOM_NATIVE_GROUP32_BF16, "ATOM_NATIVE_GROUP32_BF16"),
+        # and the native FP4 routed experts
+        (
+            getattr(hf, "expert_dtype", "fp4") == "fp4",
+            f"{getattr(hf, 'expert_dtype', None)} routed experts",
+        ),
         (
             atom_config.kv_cache_dtype in ("bf16", "fp8"),
             f"kv cache {atom_config.kv_cache_dtype}",

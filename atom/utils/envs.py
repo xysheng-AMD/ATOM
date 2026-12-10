@@ -453,6 +453,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # --- Compilation & Execution ---
     "ATOM_USE_TRITON_GEMM": lambda: os.getenv("ATOM_USE_TRITON_GEMM", "0") == "1",
+    # Run native group32 FP8 linears (DeepSeek-V4.1's dense layers) in BF16,
+    # dequantized at load: an RL rollout serving the BF16 weights its trainer
+    # holds, which a weight sync then copies rather than requantizes.
+    "ATOM_NATIVE_GROUP32_BF16": lambda: _flag_env("ATOM_NATIVE_GROUP32_BF16"),
     "ATOM_FP8_BLOCKSCALE_USE_E8M0_SCALE": lambda: (
         os.getenv("ATOM_FP8_BLOCKSCALE_USE_E8M0_SCALE", "0") == "1"
     ),

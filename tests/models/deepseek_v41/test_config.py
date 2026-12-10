@@ -80,7 +80,7 @@ def test_the_published_block_parses_to_the_group32_spec(raw_config):
         ("weight_block_size", [128, 128], "weight_block_size must be"),
         ("scale_fmt", "e8m0", "native scales must be ue8m0"),
         ("activation_scheme", "static", "dynamic FP8 activations"),
-        ("expert_dtype", "fp8", "routed experts must use native fp4"),
+        ("expert_dtype", "fp8", "routed experts must be native fp4 or bf16"),
     ],
 )
 def test_every_unsupported_quantization_field_is_refused(
@@ -128,6 +128,41 @@ def test_fp4ptpc_keeps_online_quant_and_fp4_routed_experts():
     assert config.online_quant
     routed = config.get_layer_quant_config("layers.0.ffn.experts")
     assert routed.quant_type == QuantType.per_1x32
+
+
+def test_bf16_routed_experts_reach_the_text_config(raw_config):
+    """The native checkpoint with BF16 routed experts, as a full-parameter
+    trainer holds them; the text config carries the expert dtype that V4's
+    routed-expert detection reads first."""
+    bf16 = {**raw_config["quantization_config"], "expert_dtype": "bf16"}
+    assert quantization_format(bf16) == "native"
+    assert normalize_hf_config(raw_config).expert_dtype == "fp4"
+    config = normalize_hf_config({**raw_config, "quantization_config": bf16})
+    assert config.expert_dtype == "bf16" and config.fp4ptpc is False
+    with pytest.raises(ValueError, match="FP4PTPC keeps the native fp4"):
+        quantization_format({**FP4PTPC_QUANTIZATION, "expert_dtype": "bf16"})
+
+
+def test_bf16_routed_experts_run_unquantized(raw_config):
+    """Only the routed experts change: the shared expert keeps the native
+    FP8 spec."""
+    require_gpu_stack("aiter", reason="the quant types are AITER enums")
+    from aiter import QuantType
+
+    from atom.models.deepseek_v4 import make_v4_quant_config
+
+    bf16 = {**raw_config["quantization_config"], "expert_dtype": "bf16"}
+    config = normalize_hf_config({**raw_config, "quantization_config": bf16})
+    quant = make_v4_quant_config(config)
+    assert quant.get_layer_quant_config("layers.0.ffn.experts").quant_type == (
+        QuantType.No
+    )
+    shared = quant.get_layer_quant_config("layers.0.ffn.shared_experts.w1")
+    native = make_v4_quant_config(normalize_hf_config(raw_config))
+    assert native.get_layer_quant_config("layers.0.ffn.experts").quant_type == (
+        QuantType.per_1x32
+    )
+    assert shared == native.get_layer_quant_config("layers.0.ffn.shared_experts.w1")
 
 
 def test_topology_resolves_four_physical_owners(raw_config):

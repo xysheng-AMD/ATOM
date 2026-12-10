@@ -4231,6 +4231,9 @@ class Config:
 
         factors.append(vllm_factors)
         factors.append(self.tensor_parallel_size)
+        # BF16 linears in place of the native group32 FP8 ones.
+        if envs.ATOM_NATIVE_GROUP32_BF16:
+            factors.append("native_group32_bf16")
         # PCP changes the compiled graph: when pcp>1 the indexer runs through the
         # opaque `sparse_attn_indexer_pcp` op and takes the round-robin all-gather
         # / separate-rope path. A pcp1 vs pcp2 run over the same model+source otherwise hashes

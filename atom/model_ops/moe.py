@@ -987,6 +987,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
                 global_num_experts=global_num_experts,
                 expert_map=expert_map,
                 expert_mask=layer.expert_mask,
+                moe_extra_args={"swiglu_limit": getattr(layer, "swiglu_limit", 0.0)},
                 x_scale=x_scale,
             )
         return fused_moe(
@@ -998,6 +999,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
             expert_mask=layer.expert_mask,
             activation=activation,
             num_local_tokens=scheduled_tokens_gpu,
+            swiglu_limit=getattr(layer, "swiglu_limit", 0.0),
         )
 
 

@@ -164,8 +164,11 @@ def check_mxfp4_preshuffle_k(prefix: str, weight: torch.Tensor) -> None:
 
 def native_group32_runs_bf16(rows: int = 32) -> bool:
     """Whether native group32 FP8 linears of ``rows`` x 32 weight blocks run in
-    BF16: AITER has no group32 GEMM for that block in the layout
+    BF16, dequantized at load: where ATOM_NATIVE_GROUP32_BF16 asks, or where
+    AITER has no group32 GEMM for that block in the layout
     `weight_is_stored_preshuffled` keeps."""
+    if envs.ATOM_NATIVE_GROUP32_BF16:
+        return True
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_group32_supported
 
     return not gemm_a8w8_blockscale_group32_supported(
