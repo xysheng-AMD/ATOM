@@ -909,6 +909,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # until ROCm/aiter#7967), any other keeps ATOM's mono path; "1": on, or an
     # error naming why not; "0": off.
     "ATOM_DSV41_MONO_HI": lambda: os.getenv("ATOM_DSV41_MONO_HI", "auto"),
+    # Seconds a utility command (a sleep, a wake, a weight-sync step) sent with
+    # no timeout of its own waits for every engine to answer. A wake that
+    # recaptures CUDA graphs on a busy node has taken past the 300 default.
+    "ATOM_UTILITY_TIMEOUT_S": lambda: float(os.getenv("ATOM_UTILITY_TIMEOUT_S", "300")),
     # Token-bucket TR graphs for prefill (`atom/utils/region_graph.py`): the
     # comma-separated token counts to record. A prefill longer than the largest
     # runs eagerly; empty records none. The default tops out at 3072 because

@@ -1250,6 +1250,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             (self._param_name(name, param_to_module), tensor)
             for name, tensor in named_tensors
         ]
+        self._allocate_weight_placeholders([name for name, _ in named_tensors])
         with _refused_if_it_raises(self.label):
             for name, tensor in named_tensors:
                 if name not in param_to_module and name.endswith("weight_scale_inv"):
@@ -1361,6 +1362,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             "unwritten": unwritten,
         }
 
+    def _allocate_weight_placeholders(self, names=None) -> None:
+        """The memory manager's `allocate_weight_placeholders`, where the
+        updater is mixed into a runner that has one."""
+        allocate = getattr(self, "allocate_weight_placeholders", None)
+        if allocate is not None:
+            allocate(names)
+
     def _refuse_unwritten(self, counts: dict) -> None:
         """Fail an update that left a parameter it named stale.
 
@@ -1417,6 +1425,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         whole again.
         """
         sync = self._sync
+        # What no batch wrote is allocated too: the model's derived weights,
+        # and those a partial sync leaves for `require_full` to report.
+        self._allocate_weight_placeholders()
         self._relayout_rewritten_experts()
         if sync is not None:
             self._after_weight_update()
@@ -1468,16 +1479,21 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         send. Every parameter if no checkpoint was read, as under a dummy load
         or weights imported from another engine."""
         model = self._sync_target_model()
+        kept = getattr(self, "_weights_kept_whole", ())
         loaded = self._checkpoint_param_names
         if loaded is None:
-            return dict(model.named_parameters())
+            return {n: p for n, p in model.named_parameters() if id(p) not in kept}
         # By object: a tied parameter is loaded under either of its names.
         held = {
             id(param)
             for name, param in model.named_parameters(remove_duplicate=False)
             if name in loaded
         }
-        return {n: p for n, p in model.named_parameters() if id(p) in held}
+        return {
+            n: p
+            for n, p in model.named_parameters()
+            if id(p) in held and id(p) not in kept
+        }
 
     def _write_batch(
         self,

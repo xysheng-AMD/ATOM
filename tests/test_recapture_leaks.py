@@ -64,6 +64,13 @@ def _hf(model_type):
     [
         pytest.param(_hf("deepseek_v41"), True, id="deepseek-v4.1"),
         pytest.param(_hf("llama"), False, id="other-model"),
+        pytest.param(
+            SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="llama"), sleep_keeps_kv_cache=True
+            ),
+            True,
+            id="co-located-sleep-switch",
+        ),
         pytest.param(None, False, id="no-config"),
     ],
 )

@@ -2692,6 +2692,24 @@ class Config:
     # few ms a storage on a busy host) took 2.4-8 s of DeepSeek-V4.1's two-node sync. The
     # sender's memory a round mapped stays allocated until its handle closes.
     close_ipc_handles_in_background: bool = False
+    # Parameters a weight-discarding sleep keeps, in pinned host memory, by
+    # substring of their names: the frozen ones an RL trainer's sync never
+    # sends (e.g. "attn.indexer.", "ffn.gate."). A full sync owes none of them.
+    sleep_keep_params: tuple[str, ...] = ()
+    # The wake after a weight-discarding sleep leaves the discarded parameters
+    # unallocated, and each sync batch allocates the ones it writes. Memory a
+    # co-located trainer freed a moment before the wake is handed out only once
+    # the driver is done with it (~20 GB/s on MI355X), so allocating every
+    # weight at the wake waited for all of it; spread over the sync, the wait
+    # hides behind the sync's own copies.
+    allocate_weights_on_sync: bool = False
+    # A rollout sleep leaves the KV pool allocated, whatever it releases of the
+    # weights; the wake of the KV cache only recaptures the graphs (the wake of
+    # the weights alone does not, whatever it allocates). Freeing and reallocating it
+    # landed on memory a co-located trainer had just freed and waited for the
+    # driver (up to 30 s a wake on DeepSeek-V4.1); kept, it costs its size
+    # through training, so size the pool for it (gpu_memory_utilization).
+    sleep_keeps_kv_cache: bool = False
     # Return each request's routed experts (`routed_experts` in its result):
     # for every position the model ran, the experts each MoE layer chose, as an
     # RL trainer replays them (atom/model_ops/routed_experts.py).

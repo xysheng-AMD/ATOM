@@ -5241,6 +5241,11 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        # Graphs record the weights' addresses: none may still wait for a sync
+        # to allocate it (`Config.allocate_weights_on_sync`).
+        allocate = getattr(self, "allocate_weight_placeholders", None)
+        if allocate is not None:
+            allocate()
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its

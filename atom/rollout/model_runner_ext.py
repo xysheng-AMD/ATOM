@@ -67,6 +67,8 @@ class RLHFModelRunner(
             setup_rollout_runner_msccl(config)
         super().__init__(rank, config)
         self._check_true_vocab_size(config)
+        # Before any sleep, not in one: see `_reserve_kept_host_memory`.
+        self._reserve_kept_host_memory()
 
     def _check_true_vocab_size(self, config) -> None:
         """Refuse a value that would mask nothing, rather than mask nothing.

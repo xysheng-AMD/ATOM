@@ -672,7 +672,9 @@ class EngineUtilityHandler:
                 # The engine reads the name to keep its record of the group.
                 raise TypeError(f"{method} takes group_name as a keyword")
             replies = self.runner_mgr.collective_rpc(
-                method, payload, timeout=_remaining_timeout(args, 300.0)
+                method,
+                payload,
+                timeout=_remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
             )
         except Exception as exc:  # noqa: BLE001 - reported, never raised at the loop
             # Raising here would kill the EngineCore busy loop and take the
@@ -998,9 +1000,11 @@ class EngineUtilityHandler:
         return reply
 
     def _utility_on_every_rank(
-        self, cmd: str, method: str, *call_args, timeout: float = 300.0
+        self, cmd: str, method: str, *call_args, timeout: float | None = None
     ) -> dict:
         """Run an EngineCore-owned worker operation and hear every TP rank."""
+        if timeout is None:
+            timeout = envs.ATOM_UTILITY_TIMEOUT_S
         payload = RpcPayload(
             request_id=f"{cmd}-{uuid.uuid4().hex}",
             args=call_args,
@@ -1042,7 +1046,7 @@ class EngineUtilityHandler:
             "release_memory",
             "release_memory",
             tags,
-            timeout=_remaining_timeout(args, 300.0),
+            timeout=_remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
         )
         logger.info(f"{self.label}: release_memory completed, tags={tags}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
@@ -1060,7 +1064,7 @@ class EngineUtilityHandler:
             "resume_memory",
             "resume_memory",
             tags,
-            timeout=_remaining_timeout(args, 300.0),
+            timeout=_remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
         )
         logger.info(f"{self.label}: resume_memory completed, tags={tags}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
@@ -1071,7 +1075,7 @@ class EngineUtilityHandler:
         reply = self._utility_on_every_rank(
             "clear_kv_cache",
             "clear_kv_cache",
-            timeout=_remaining_timeout(args, 300.0),
+            timeout=_remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
         )
         logger.info(f"{self.label}: KV cache cleared")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
@@ -1179,7 +1183,7 @@ class EngineUtilityHandler:
         reply = self._utility_on_every_rank(
             WEIGHTS_STOPPED_CMD,
             "await_forwards",
-            timeout=_remaining_timeout(args, 300.0),
+            timeout=_remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
         )
         if args.get("rewrite") and "error" not in reply:
             # The daemon refuses a load for a server that says it could not go
@@ -1188,7 +1192,7 @@ class EngineUtilityHandler:
             asked = self._utility_on_every_rank(
                 WEIGHTS_STOPPED_CMD,
                 "other_weights_refusal",
-                timeout=_remaining_timeout(args, 300.0),
+                timeout=_remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
             )
             why = asked.get("error") or asked["result"]
             if why:
@@ -1197,7 +1201,7 @@ class EngineUtilityHandler:
             reply = self._together_on_every_rank(
                 WEIGHTS_STOPPED_CMD,
                 "undo_weight_changes",
-                _remaining_timeout(args, 300.0),
+                _remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
             )
         if args.get("abort") and "error" not in reply:
             reply["aborted"] = self.engine.abort_requests(
@@ -1217,7 +1221,7 @@ class EngineUtilityHandler:
             reply = self._together_on_every_rank(
                 WEIGHTS_IN_USE_CMD,
                 "weights_changed",
-                _remaining_timeout(args, 300.0),
+                _remaining_timeout(args, envs.ATOM_UTILITY_TIMEOUT_S),
             )
         if "error" not in reply:
             self.engine.resume_generation()
