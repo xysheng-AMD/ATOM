@@ -2687,6 +2687,11 @@ class Config:
     # EPLB master switch + sub-config
     eplb_enable: bool = False
     eplb_config: EPLBConfig = field(default_factory=EPLBConfig)
+    # A zero-copy IPC sync closes each round's handles on a worker thread once the round's
+    # copies are done, instead of before the round returns: closing (hipIpcCloseMemHandle, a
+    # few ms a storage on a busy host) took 2.4-8 s of DeepSeek-V4.1's two-node sync. The
+    # sender's memory a round mapped stays allocated until its handle closes.
+    close_ipc_handles_in_background: bool = False
 
     # only use for plugin mode
     plugin_config: PluginConfig | None = None

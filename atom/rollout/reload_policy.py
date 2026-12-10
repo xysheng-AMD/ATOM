@@ -114,6 +114,27 @@ def is_expert_parallel(module: torch.nn.Module) -> bool:
     )
 
 
+def expert_parallel_refusal(module: torch.nn.Module) -> str | None:
+    """Why a sync cannot write this expert-parallel MoE, or None. A rank that
+    holds a plain share of the experts takes the ones it holds, each into the
+    local slot ``expert_map`` gives it."""
+    if getattr(module, "num_redundant_experts", 0):
+        return "carry redundant expert replicas, which are filled after loading"
+    if not is_expert_parallel(module):
+        return None
+    if getattr(module, "num_fused_shared_experts", 0):
+        return (
+            "are expert-parallel with a fused shared expert, whose slot a sync "
+            "addresses by its global id"
+        )
+    if requantizes_synced_experts(module):
+        return (
+            "are expert-parallel with FP8 experts a sync requantizes, which "
+            "it addresses by their global ids"
+        )
+    return None
+
+
 class ReloadPolicyMixin:
     """What a weight updater asks before a sync's first write. Its host, a
     ModelRunner, gives it the model (``_sync_target_model``), ``config`` and
@@ -170,18 +191,13 @@ class ReloadPolicyMixin:
                 "kv_b_proj and leaves them as they were"
             )
         expert_parallel = [
-            prefix
+            (prefix, why)
             for prefix, module in model.named_modules()
-            if is_expert_parallel(module)
+            if (why := expert_parallel_refusal(module))
         ]
         if expert_parallel:
-            return (
-                f"{len(expert_parallel)} MoE layer(s), {expert_parallel[0]!r} "
-                f"among them, are expert-parallel or carry redundant expert "
-                f"replicas: incoming expert ids then address a rank's local "
-                f"slots through expert_map, and the replicas are filled after "
-                f"loading, neither of which the updater tracks"
-            )
+            prefix, why = expert_parallel[0]
+            return f"{len(expert_parallel)} MoE layer(s), {prefix!r} among them, {why}"
         refused_experts = [
             (prefix, why)
             for prefix, module in model.named_modules()

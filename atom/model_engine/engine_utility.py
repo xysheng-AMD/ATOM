@@ -41,6 +41,7 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
         "update_weights",
         "update_weights_shm",
         "update_weights_ipc",
+        "update_weights_ipc_tensors",
         RECEIVE_WEIGHTS_RDMA_CMD,
     }
 )
@@ -219,6 +220,7 @@ class EngineUtilityHandler:
         "update_weights": "_handle_update_weights",
         "update_weights_shm": "_handle_update_weights_shm",
         "update_weights_ipc": "_handle_update_weights_ipc",
+        "update_weights_ipc_tensors": "_handle_update_weights_ipc_tensors",
         RECEIVE_WEIGHTS_RDMA_CMD: "_handle_receive_weights_rdma",
         DISCARD_WEIGHT_SYNC_CMD: "_handle_discard_failed_weight_sync",
         FINISH_WEIGHT_SYNC_CMD: "_handle_finish_weight_sync",
@@ -952,6 +954,20 @@ class EngineUtilityHandler:
             args.get("bucket_meta", {}),
             args.get("is_last", True),
             args.get("ipc_handles"),
+            barrier=True,
+        )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_update_weights_ipc_tensors(self, args: dict) -> dict:
+        """Handle a CUDA IPC update from the sender's own tensors: each
+        ModelRunner writes those on its GPU (`load_weights_via_ipc_tensors`)."""
+        reply = self._update_on_every_rank(
+            "update_weights_ipc_tensors",
+            "update_weights_from_ipc_tensors",
+            args,
+            args.get("handles", {}),
+            args.get("is_last", True),
             barrier=True,
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))

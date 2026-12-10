@@ -120,6 +120,7 @@ def test_it_reports_only_safe_methods_that_actually_exist():
             "clear_kv_cache",
             "release_memory",
             "update_weights_from_ipc",
+            "update_weights_from_ipc_tensors",
         )
     ).get_worker_capabilities()
     # The other methods need EngineUtilityHandler to maintain engine state
