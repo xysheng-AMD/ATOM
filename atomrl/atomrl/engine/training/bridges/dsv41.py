@@ -17,6 +17,9 @@ Trained: everything except the routed experts (FP4 in the release, and ATOM
 cannot take them in a weight sync), the indexers (no gradient reaches what is
 a discrete top-k; left trainable, weight decay alone would move them), the
 router's expert bias and the Engram tables, which are not parameters. With
+``megatron_cfg.dsv41_train_routed_experts`` the routed experts train too (all
+parameters but the indexers: full-parameter RL), and ``moe_router_freeze_gate``
+freezes the router, as Miles' full-parameter recipe does. With
 ``megatron_cfg.dsv41_lora`` only LoRA adapters train (``models.deepseek_v41.lora``).
 """
 
@@ -25,6 +28,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -34,6 +38,24 @@ import torch.distributed as dist
 logger = logging.getLogger(__name__)
 
 FROZEN = (".ffn.layer.experts.", ".attn.indexer.")
+ROUTED_EXPERTS = ".ffn.layer.experts."
+
+
+def frozen_parts(ec: dict) -> tuple[str, ...]:
+    """The parameter-name parts that do not train (see the module docstring)."""
+    if ec.get("dsv41_train_routed_experts"):
+        return tuple(part for part in FROZEN if part != ROUTED_EXPERTS)
+    return FROZEN
+
+
+def freeze_untrained(stage: torch.nn.Module, ec: dict) -> None:
+    """Stop the gradient of every parameter `frozen_parts` names. Never turns one back on:
+    Megatron freezes the router itself under ``moe_router_freeze_gate`` and asserts it stays.
+    """
+    parts = frozen_parts(ec)
+    for name, p in stage.named_parameters():
+        if any(part in name for part in parts):
+            p.requires_grad_(False)
 
 
 def is_dsv41(hf: dict) -> bool:
@@ -90,6 +112,7 @@ def build_dsv41_config(
         "dsv4_mode": True,
         "dsv4_hc_mult": cfg.hc_mult,
         "freeze_e_score_correction_bias": True,
+        "moe_router_freeze_gate": bool(ec.get("moe_router_freeze_gate", False)),
         "deterministic_mode": deterministic,
         "gradient_accumulation_fusion": False,
         "perform_initialization": False,
@@ -146,22 +169,30 @@ def megatron_model_class() -> type:
             position_ids=None,
             attention_mask=None,
             packed_seq_params=None,
+            routes=None,
             **_,
         ):
+            """``routes`` [1, s, this stage's layers, top_k]: the rollout's experts (R3)."""
             from atomrl.models.deepseek_v41 import ops
 
             # the engine's log-prob pass runs the model in eval mode
             with ops.forward_only(not self.training):
-                return self._forward(input_ids, packed_seq_params)
+                return self._forward(input_ids, packed_seq_params, routes)
 
-        def _forward(self, input_ids, packed_seq_params):
+        def _forward(self, input_ids, packed_seq_params, routes):
             stream = None if self.pre_process else self.input_tensor
             cu = getattr(packed_seq_params, "cu_seqlens_q", None)
             if cu is None or cu.numel() <= 2:
-                return self.stage(input_ids, stream, return_hidden=self.post_process)
+                return self.stage(
+                    input_ids, stream, return_hidden=self.post_process, routes=routes
+                )
             if not (self.pre_process and self.post_process):
                 raise NotImplementedError(
                     "V4.1 runs several sequences per microbatch only at PP=1"
+                )
+            if routes is not None:
+                raise NotImplementedError(
+                    "V4.1 replays routes (R3) for one sequence a microbatch only"
                 )
             spans = list(zip(cu[:-1].tolist(), cu[1:].tolist()))
             rows = input_ids.new_zeros(
@@ -297,7 +328,16 @@ def build_dsv41_model(engine, hf: dict, tfcfg) -> torch.nn.Module:
 
     ec = engine.engine_config
     if engine._r3_enabled:
-        raise NotImplementedError("DeepSeek-V4.1 has no routing replay yet")
+        from atomrl.engine.training.megatron_r3_replay import clear_stale_instances
+
+        clear_stale_instances()
+    if (
+        ec.get("dsv41_train_routed_experts")
+        and LoRASpec.from_config(ec.get("dsv41_lora")) is not None
+    ):
+        raise ValueError(
+            "dsv41_train_routed_experts trains the base in full; it does not combine with dsv41_lora"
+        )
     cfg = DSV41Config.from_hf(hf)
     pp, pp_rank = (
         mpu.get_pipeline_model_parallel_world_size(),
@@ -352,9 +392,7 @@ def build_dsv41_model(engine, hf: dict, tfcfg) -> torch.nn.Module:
     stage.to(device)
     # read and dequantized on the GPU: a rank's FP4 experts are ~70 GB of BF16 at EP=8
     report = load_released(stage, engine.model_name, device=device)
-    for name, p in stage.named_parameters():
-        if any(part in name for part in FROZEN):
-            p.requires_grad_(False)
+    freeze_untrained(stage, ec)
     spec = LoRASpec.from_config(ec.get("dsv41_lora"))
     if spec is not None:
         lora.attach(stage, spec)
@@ -384,7 +422,10 @@ def build_dsv41_model(engine, hf: dict, tfcfg) -> torch.nn.Module:
     print(
         f"MegatronNativeEngine[{engine._rank()}]: DeepSeek-V4.1 layers [{start}, {end}) of {cfg.n_layers}, "
         f"{report['loaded']} tensors loaded, {report['mapped']} engram tables mapped from {engine.model_name} | "
-        f"{held / 1e9:.2f}B params here, {trained / 1e9:.2f}B trained | ep={engine._ep} pp={pp} "
+        f"{held / 1e9:.2f}B params here, {trained / 1e9:.2f}B trained (routed experts "
+        f"{'trained' if ROUTED_EXPERTS not in frozen_parts(ec) else 'frozen'}"
+        f"{'' if ec.get('dsv41_sync_routed_experts', True) else ' and left out of the weight sync'}, router "
+        f"{'frozen' if ec.get('moe_router_freeze_gate') else 'trained'}) | ep={engine._ep} pp={pp} "
         f"recompute={recompute_note} quant={quant} | LoRA {lora_note} | sparse-attention kv grad="
         + ("sorted (deterministic)" if ops.DETERMINISTIC_KV_GRAD else "atomic")
         + " | top-k ties "
@@ -408,9 +449,13 @@ def output_head(engine) -> torch.Tensor:
     return engine.module.stage.head.weight
 
 
-def checkpoint_names(name: str, tensor: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+def checkpoint_names(
+    name: str, tensor: torch.Tensor, *, first_expert: int = 0
+) -> list[tuple[str, torch.Tensor]]:
     """A ``DSV41MegatronModel`` parameter as the released checkpoint names it
-    (what ATOM's weight updater takes), split where Megatron fuses."""
+    (what ATOM's weight updater takes), split where Megatron fuses. Local expert k of
+    a rank whose first expert is ``first_expert`` is the model's expert ``first_expert + k``.
+    """
     name = name.removeprefix("module.").removeprefix("stage.")
     if ".ffn.layer." not in name:
         return [(name, tensor)]
@@ -425,13 +470,29 @@ def checkpoint_names(name: str, tensor: torch.Tensor) -> list[tuple[str, torch.T
         ]
     if rest == "shared_experts.linear_fc2.weight":
         return [(f"{block}.ffn.shared_experts.w2.weight", tensor)]
+    m = re.fullmatch(r"experts\.linear_fc([12])\.weight(\d+)", rest)
+    if m is not None:
+        expert = f"{block}.ffn.experts.{first_expert + int(m.group(2))}"
+        if m.group(1) == "1":
+            gate, up = tensor.chunk(2)
+            return [(f"{expert}.w1.weight", gate), (f"{expert}.w3.weight", up)]
+        return [(f"{expert}.w2.weight", tensor)]
     raise KeyError(f"{name}: no checkpoint name for this MoE parameter")
 
 
-def _trained(module) -> list[tuple[str, torch.Tensor]]:
+def _first_experts(module) -> dict[str, int]:
+    """Parameter-name prefix of each `MegatronMoE`'s experts -> the model's number of its first."""
+    return {
+        f"{name}.layer.experts.": m.ep_rank * m.n_local
+        for name, m in module.named_modules()
+        if hasattr(m, "ep_rank") and hasattr(m, "n_local")
+    }
+
+
+def _trained(module, *, experts: bool = True) -> list[tuple[str, torch.Tensor]]:
     """What a weight sync sends under the release's names: the trained parameters; with LoRA,
     the adapted base weights with their adapters merged in, or the adapters themselves.
-    """
+    ``experts=False`` leaves trained routed experts out."""
     from atomrl.models.deepseek_v41 import lora
 
     stage = getattr(module, "stage", module)
@@ -445,22 +506,44 @@ def _trained(module) -> list[tuple[str, torch.Tensor]]:
             for name, w in lora.merged(module)
             for pair in checkpoint_names(name, w)
         ]
+    first = _first_experts(module)
     return [
         pair
         for name, p in module.named_parameters()
-        if p.requires_grad
-        for pair in checkpoint_names(name, p.detach())
+        if p.requires_grad and (experts or ROUTED_EXPERTS not in name)
+        for pair in checkpoint_names(
+            name,
+            p.detach(),
+            first_expert=next((v for k, v in first.items() if name.startswith(k)), 0),
+        )
     ]
+
+
+def _syncs_experts(engine) -> bool:
+    """``megatron_cfg.dsv41_sync_routed_experts`` (default on). Off is for bringing the training
+    side up against a rollout engine that cannot take expert updates yet: the rollout then keeps
+    sampling from the release's experts while the trainer's move, so it is not a valid RL run.
+    """
+    return bool(
+        (getattr(engine, "engine_config", None) or {}).get(
+            "dsv41_sync_routed_experts", True
+        )
+    )
 
 
 def export_dsv41(engine, **_) -> Iterator[tuple[str, torch.Tensor]]:
     """The trained parameters of the whole model under their checkpoint names (see
     `_trained`), one tensor at a time, on every rank: each stage's in turn, broadcast over
     the PP group (a stage's names are already the model's layer numbers).
+
+    With the routed experts trained, a rank holds only its EP slice of them, and so does
+    its PP peer (the same EP rank of the other stage): so a rank yields every stage's
+    non-expert weights and its own experts of every layer, which is the share of a
+    rollout engine that splits the experts over EP the same way.
     Collective: every rank must drain it."""
     from megatron.core import parallel_state as mpu
 
-    local = _trained(engine.module)
+    local = _trained(engine.module, experts=_syncs_experts(engine))
     pp = mpu.get_pipeline_model_parallel_world_size()
     if pp == 1:
         yield from local
@@ -484,3 +567,102 @@ def export_dsv41(engine, **_) -> Iterator[tuple[str, torch.Tensor]]:
             )
             dist.broadcast(t, src=root, group=group)
             yield name, t
+
+
+def export_local_dsv41(engine) -> list[tuple[str, torch.Tensor]]:
+    """What a weight sync carries from this rank alone (no PP broadcast), under the release's
+    names, in layer order: the live parameters themselves or views of them, never copies, for a
+    receiver on the same GPU to map (a CUDA IPC handle of a view carries its offset). They stay
+    put until the trainer parks its parameters again (``offload_params_during_rollout``), after
+    which they live at a new address."""
+    return _trained(engine.module, experts=_syncs_experts(engine))
+
+
+def cut_rounds(
+    meta: list[tuple[str, tuple[int, ...], torch.dtype]], bucket_bytes: int
+) -> list[list]:
+    """`meta` ``[(name, shape, dtype)]`` in order, cut into consecutive buckets of at most
+    `bucket_bytes` (a larger tensor makes a bucket of its own)."""
+    rounds: list[list] = []
+    size = 0
+    for entry in meta:
+        nbytes = (
+            torch.Size(entry[1]).numel()
+            * torch.empty((), dtype=entry[2]).element_size()
+        )
+        if rounds and rounds[-1] and size + nbytes <= bucket_bytes:
+            rounds[-1].append(entry)
+            size += nbytes
+        else:
+            rounds.append([entry])
+            size = nbytes
+    return rounds
+
+
+def export_peer_rounds_dsv41(
+    engine, bucket_bytes: int
+) -> Iterator[list[tuple[str, torch.Tensor]]]:
+    """The other pipeline stages' share of a same-GPU sync (`export_local_dsv41` is this rank's):
+    each stage's tensors broadcast over the PP group in turn, as `export_dsv41` does, cut into
+    buckets of about `bucket_bytes`; a bucket's tensors are received into fresh buffers on this
+    GPU and yielded together. The rank sending a bucket yields an empty list, so every rank of
+    the group yields once per bucket and they stay in lockstep. A bucket's buffers may go once
+    the next is asked for. Collective: every rank must drain it."""
+    from megatron.core import parallel_state as mpu
+
+    pp = mpu.get_pipeline_model_parallel_world_size()
+    if pp == 1:
+        return
+    local = _trained(engine.module, experts=_syncs_experts(engine))
+    device = (
+        local[0][1].device
+        if local
+        else torch.device("cuda", torch.cuda.current_device())
+    )
+    group, rank = (
+        mpu.get_pipeline_model_parallel_group(),
+        mpu.get_pipeline_model_parallel_rank(),
+    )
+    meta: list = [None] * pp
+    dist.all_gather_object(
+        meta, [(k, tuple(t.shape), t.dtype) for k, t in local], group=group
+    )
+    mine = dict(local)
+    for src in range(pp):
+        root = dist.get_global_rank(group, src)
+        for bucket in cut_rounds(meta[src], bucket_bytes):
+            got = []
+            for name, shape, dtype in bucket:
+                t = (
+                    mine[name].contiguous()
+                    if src == rank
+                    else torch.empty(shape, dtype=dtype, device=device)
+                )
+                dist.broadcast(t, src=root, group=group)
+                if src != rank:
+                    got.append((name, t))
+            yield got
+
+
+def export_holdings(
+    engine,
+) -> dict[str, tuple[tuple[int, ...], torch.dtype, list[int]]]:
+    """Every tensor a weight sync carries, under its checkpoint name -> (shape, dtype, the
+    global ranks holding it before `export_dsv41`'s PP broadcast): what a rollout engine can
+    plan a full sync from without draining an export. Collective over the world."""
+    local = [
+        (k, tuple(t.shape), t.dtype)
+        for k, t in _trained(engine.module, experts=_syncs_experts(engine))
+    ]
+    every: list = [None] * dist.get_world_size()
+    dist.all_gather_object(every, local)
+    out: dict[str, tuple[tuple[int, ...], torch.dtype, list[int]]] = {}
+    for rank, items in enumerate(every):
+        for name, shape, dtype in items:
+            held = out.setdefault(name, (shape, dtype, []))
+            if held[:2] != (shape, dtype):
+                raise ValueError(
+                    f"{name}: rank {rank} holds {shape} {dtype}, another {held[0]} {held[1]}"
+                )
+            held[2].append(rank)
+    return out

@@ -26,6 +26,8 @@ class FakeEngine:
         self.offline_calls = 0
         # seq id -> ATOM leave reason; unset ones report none, as an older ATOM.
         self.reasons: dict[int, str] = {}
+        # what an ATOM with enable_return_routed_experts attaches to every output
+        self.routes = None
         self.io_processor = SimpleNamespace(
             preprocess_fanout=self._preprocess_fanout,
             postprocess=self._postprocess,
@@ -52,6 +54,8 @@ class FakeEngine:
             }
             if seq.id in self.reasons:
                 outputs[seq.id]["finish_reason"] = self.reasons[seq.id]
+            if self.routes is not None:
+                outputs[seq.id]["routed_experts"] = self.routes
         return outputs
 
     def step(self):
@@ -77,6 +81,7 @@ class FakeEngine:
                 "token_ids": [7],
                 "logprobs": [-7.0],
                 "finish_reason": "max_tokens",
+                **({} if self.routes is None else {"routed_experts": self.routes}),
             }
             for _ in prompts
         ]
@@ -228,3 +233,26 @@ def test_an_offline_batch_reports_why_each_completion_ended() -> None:
     [result] = asyncio.run(_server(engine).generate_batch([[5]], {}))
     assert engine.offline_calls == 1
     assert result["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize("pump", [False, True])
+def test_routed_experts_reach_the_trainer_on_either_path(pump) -> None:
+    """R3: ATOM attaches each result's routed experts; the trainer reads them as vLLM's."""
+    engine = FakeEngine()
+    server = _server(engine)
+    engine.routes = [[[1, 2]], [[3, 4]]]
+
+    async def run():
+        if not pump:
+            return await server.generate_batch([[5]], {})
+        call = asyncio.ensure_future(server.generate_group([1, 2], 1, {}))
+        await asyncio.sleep(0.05)
+        for seqs in engine.added:
+            engine.finish(*seqs)
+        return await asyncio.wait_for(call, timeout=5)
+
+    [result] = asyncio.run(run())
+    assert result["routed_experts"] == [[[1, 2]], [[3, 4]]]
+    engine.routes = None
+    [plain] = asyncio.run(server.generate_batch([[5]], {})) if not pump else [{}]
+    assert "routed_experts" not in plain

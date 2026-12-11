@@ -542,6 +542,16 @@ class AtomActorWorker(BaseWorker):
                 "dsv41_recompute_parts": bool(
                     meg_cfg.get("dsv41_recompute_parts", True)
                 ),
+                "dsv41_train_routed_experts": bool(
+                    meg_cfg.get("dsv41_train_routed_experts", False)
+                ),
+                "dsv41_sync_routed_experts": bool(
+                    meg_cfg.get("dsv41_sync_routed_experts", True)
+                ),
+                "moe_router_freeze_gate": bool(
+                    meg_cfg.get("moe_router_freeze_gate", False)
+                ),
+                "expert_optimizer_stream": meg_cfg.get("expert_optimizer_stream"),
                 "dsv41_logprob_attention": str(
                     meg_cfg.get("dsv41_logprob_attention") or "reference"
                 ),
@@ -910,6 +920,67 @@ class AtomActorWorker(BaseWorker):
         release = getattr(self._engine, "release_grad_buffers", None)
         return {
             "grad_buffer_bytes_freed": float(release()) if callable(release) else 0.0
+        }
+
+    def offload_params(self) -> dict[str, float]:
+        """Park the engine's parameters in host memory while a colocated rollout runs, if it can."""
+        offload = getattr(self._engine, "offload_params", None)
+        return {"param_bytes_offloaded": float(offload()) if callable(offload) else 0.0}
+
+    def onload_params(self) -> dict[str, float]:
+        """Bring back what `offload_params` parked (nothing if it parked nothing)."""
+        onload = getattr(self._engine, "onload_params", None)
+        return {"param_bytes_onloaded": float(onload()) if callable(onload) else 0.0}
+
+    def cuda_mem_info(self) -> dict[str, float]:
+        import torch
+
+        free, total = torch.cuda.mem_get_info()
+        return {"free_gib": free / (1 << 30), "total_gib": total / (1 << 30)}
+
+    def ipc_tensor_handles_local(self) -> dict[str, Any]:
+        """This rank's own share of a same-GPU weight sync (``weight_sync.backend: ipc_tensors``):
+        CUDA IPC handles of the live parameters it syncs, keyed by its physical GPU. They stay
+        referenced, and so must not move, until `release_ipc_round`."""
+        return self._ipc_round(self._engine.get_local_sync_tensors())
+
+    def ipc_tensor_handles_peer_round(self, bucket_mb: int = 2048) -> dict[str, Any]:
+        """The next bucket of the other pipeline stages' share, received onto this GPU; ``done``
+        once every bucket has been handed out. Collective over the PP group: every rank takes
+        every round."""
+        rounds = getattr(self, "_ipc_peer_rounds", None)
+        if rounds is None:
+            rounds = self._ipc_peer_rounds = iter(
+                self._engine.iter_peer_sync_rounds(int(bucket_mb) << 20)
+            )
+        try:
+            tensors = next(rounds)
+        except StopIteration:
+            self._ipc_peer_rounds = None
+            return {**self._ipc_round([]), "done": True}
+        return {**self._ipc_round(tensors), "done": False}
+
+    def release_ipc_round(self) -> bool:
+        """Drop the last round's tensors: the rollout has written them."""
+        self._ipc_kept = None
+        return True
+
+    def abort_ipc_rounds(self) -> bool:
+        """Drop a sync that stopped part-way: its tensors and its unfinished peer rounds."""
+        self._ipc_kept = None
+        self._ipc_peer_rounds = None
+        return True
+
+    def _ipc_round(self, tensors) -> dict[str, Any]:
+        from torch.multiprocessing.reductions import reduce_tensor
+
+        self._ipc_kept = list(tensors)
+        return {
+            "device": str(
+                torch.cuda.get_device_properties(torch.cuda.current_device()).uuid
+            ),
+            "handles": [(name, reduce_tensor(t)) for name, t in self._ipc_kept],
+            "bytes": sum(t.numel() * t.element_size() for _, t in self._ipc_kept),
         }
 
     def get_memory_stats(self) -> dict[str, float]:
@@ -1488,11 +1559,14 @@ class AtomActorWorker(BaseWorker):
         host = ray.util.get_node_ip_address()
         return f"http://{host}:{server.server_port}"
 
-    def save_checkpoint(self, local_path: str, global_step: int = 0) -> bool:
+    def save_checkpoint(
+        self, local_path: str, global_step: int = 0, model_only: bool = False
+    ) -> bool:
         """Save this actor rank's sharded training state.
 
         This mirrors verl's Ray worker checkpoint contract: every actor writes
         its own model/optimizer/scheduler shard under the same step directory.
+        ``model_only`` writes the model shard alone.
         """
         if self._engine is None:
             raise RuntimeError("init_model() must be called before save_checkpoint().")
@@ -1504,12 +1578,14 @@ class AtomActorWorker(BaseWorker):
             os.environ.get("ATOMRL_CHECKPOINT_FORMAT", "").lower() == "rank_local"
         )
         if not use_rank_local and hasattr(self._engine, "save_dist_checkpoint"):
-            self._engine.save_dist_checkpoint(str(path), global_step=global_step)
+            self._engine.save_dist_checkpoint(
+                str(path), global_step=global_step, model_only=model_only
+            )
             return True
         rank = int(self.rank)
         world = int(self.world_size)
         module = getattr(self._engine, "module", None)
-        optimizer = getattr(self._engine, "optimizer", None)
+        optimizer = None if model_only else getattr(self._engine, "optimizer", None)
         scheduler = getattr(self._engine, "lr_scheduler", None)
         if module is None:
             raise RuntimeError("Engine has no module to checkpoint.")

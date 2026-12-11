@@ -319,6 +319,23 @@ class MegatronConfig:
     # its recompute (Engram, the attention half, the FFN half). Holds one part's activations at a
     # time rather than the layer's (~98 GB a layer at 64K positions) for a third forward of each.
     dsv41_recompute_parts: bool = True
+    # DeepSeek-V4.1: train the routed experts too (full-parameter RL). Their optimizer state
+    # (fp32 master and moments, ~272 GB a rank at EP8 x PP2) cannot stay on the GPU.
+    dsv41_train_routed_experts: bool = False
+    # With trained routed experts, the weight sync carries them. Off only to bring the training
+    # side up against a rollout engine that cannot take them yet (not a valid RL run).
+    dsv41_sync_routed_experts: bool = True
+    # Freeze the MoE router's gate weight (Megatron's TransformerConfig field; DeepSeek-V4.1
+    # bridge). Miles' full-parameter V4.1 recipe requires it.
+    moe_router_freeze_gate: bool = False
+    # Megatron-Native: step the expert-parallel parameters from optimizer state streamed off
+    # the GPU (``engine.training.disk_adam``; keys in ``disk_adam.options``). Unset: they go to
+    # Megatron's distributed optimizer with everything else.
+    expert_optimizer_stream: dict | None = None
+    # Colocated rollout: park the trainer's parameters in pinned host memory from each weight
+    # sync until the next log-prob pass (and from start-up until the first one), so the rollout
+    # engine wakes into their device memory. ~600 GB of host memory a node for V4.1 at EP8 x PP2.
+    offload_params_during_rollout: bool = False
     # DeepSeek-V4.1: "atom" runs the sparse attention of the log-prob forward (no gradient: the
     # old-policy log-probs) through ATOM's BF16 prefill kernel instead of this model's fp32 gather.
     dsv41_logprob_attention: str = "reference"
@@ -945,8 +962,8 @@ class QuantizationConfig:
 
 @dataclass
 class R3Config:
-    # Production R3 is vLLM + hard_assignment only. ``assert_supported_r3``
-    # fail-closes ATOM backends and replay_mode=distribution.
+    # Production R3 is hard_assignment from a vLLM or ATOM rollout. ``assert_supported_r3``
+    # fail-closes other backends and replay_mode=distribution.
     enabled: bool = False
     record_router_logits: bool = False
     replay_mode: str = "hard_assignment"
@@ -1053,6 +1070,9 @@ class CheckpointConfig:
     save_steps: int = 50
     save_total_limit: int = 3
     resume: bool = True
+    # False saves the policy's weights alone, which cannot be resumed from: for a run whose
+    # optimizer state is too large to save (full-parameter Adam streamed to disk).
+    save_optimizer: bool = True
 
 
 @dataclass
@@ -1112,12 +1132,18 @@ class WeightSyncConfig:
 
     enabled: bool = True
     # auto preserves the legacy selection; production choices are
-    # shared_folder and rdma.
-    backend: str = "auto"  # auto | shared_folder | rdma
+    # shared_folder and rdma. ipc_tensors: colocated, each rollout rank maps the
+    # trainer's own tensors on its GPU (a family with ModelSpec.export_local_weights).
+    backend: str = "auto"  # auto | shared_folder | rdma | ipc_tensors
     shared_folder: str = "/volumes/oss1/atomrl_weight_sync"
     bucket_size_mb: int = 1024
     timeout_s: int = 600
     verify_full_load: bool = True
+    # A sleeping colocated rollout wakes its KV cache before the trainer parks its parameters
+    # (`offload_params_during_rollout`), when the card holds both: memory the driver has just
+    # been handed back is reclaimed at ~20 GB/s before it can be handed out again, and a KV wake
+    # into the parameters' memory waited on it (3-32 s for DeepSeek-V4.1's 72 GiB a card).
+    wake_kv_before_offload: bool = False
     # Colocated vLLM, DeepSeek-V4: send each rollout TP rank only its slice of
     # every routed expert instead of the whole tensor for vLLM to cut.
     expert_tp_slice: bool = False

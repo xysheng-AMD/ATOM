@@ -381,6 +381,36 @@ class HeadLogits:
         return torch.cat(lps), (torch.cat(ents) if want_entropy else None)
 
 
+class _HostStash:
+    """A device tensor's bytes in pinned host memory, in chunks of 1 GiB: torch rounds a pinned
+    allocation up to a power of two, which for one 68 GB buffer would pin 128 GB."""
+
+    CHUNK = 1 << 30
+
+    def __init__(self, nbytes: int):
+        self.nbytes = nbytes
+        self.chunks = [
+            torch.empty(
+                min(self.CHUNK, nbytes - a),
+                dtype=torch.uint8,
+                pin_memory=torch.cuda.is_available(),
+            )
+            for a in range(0, nbytes, self.CHUNK)
+        ]
+
+    def save(self, flat: torch.Tensor) -> None:
+        for a, chunk in zip(range(0, self.nbytes, self.CHUNK), self.chunks):
+            chunk.copy_(flat[a : a + chunk.numel()], non_blocking=True)
+        if flat.is_cuda:
+            torch.cuda.current_stream(flat.device).synchronize()
+
+    def load(self, flat: torch.Tensor) -> None:
+        for a, chunk in zip(range(0, self.nbytes, self.CHUNK), self.chunks):
+            flat[a : a + chunk.numel()].copy_(chunk, non_blocking=True)
+        if flat.is_cuda:
+            torch.cuda.current_stream(flat.device).synchronize()
+
+
 class MegatronBaseEngine(BaseEngine):
     """Shared implementation for concrete Megatron-Core engines."""
 
@@ -453,6 +483,43 @@ class MegatronBaseEngine(BaseEngine):
                 freed += storage.nbytes()
                 storage.resize_(0)
         return float(freed)
+
+    def offload_params(self) -> float:
+        """Move the DDP buffers' parameters to pinned host memory until `onload_params`, and
+        free their device memory; return the bytes moved. For a colocated rollout that needs
+        the device while the trainer waits: nothing reads a parameter between a weight sync
+        and the next log-prob pass. Every parameter is a view of its buffer, so the storage is
+        shrunk in place (as `release_grad_buffers` does) and the views come back with it.
+        """
+        moved = 0
+        for buf in self._grad_buffers():
+            storage = (
+                buf.param_data.untyped_storage() if buf.param_data is not None else None
+            )
+            if storage is None or not storage.nbytes():
+                continue
+            stash = getattr(buf, "_atomrl_param_stash", None)
+            if stash is None:
+                stash = buf._atomrl_param_stash = _HostStash(storage.nbytes())
+            stash.save(buf.param_data.view(torch.uint8))
+            moved += storage.nbytes()
+            storage.resize_(0)
+        return float(moved)
+
+    def onload_params(self) -> float:
+        """Bring back what `offload_params` moved; return the bytes moved (0 if nothing was off)."""
+        moved = 0
+        for buf in self._grad_buffers():
+            stash = getattr(buf, "_atomrl_param_stash", None)
+            storage = (
+                buf.param_data.untyped_storage() if buf.param_data is not None else None
+            )
+            if stash is None or storage is None or storage.nbytes():
+                continue
+            storage.resize_(stash.nbytes)
+            stash.load(buf.param_data.view(torch.uint8))
+            moved += stash.nbytes
+        return float(moved)
 
     def _zero_grad_buffer(self) -> None:
         for buf in self._grad_buffers():
@@ -934,8 +1001,12 @@ class MegatronBaseEngine(BaseEngine):
                 )
                 stats["clip_sum"] = float((clipped.float() * mask).sum())
                 if rlp is not None:
-                    stats["rc_kl_sum"] = float(((rlp - token_lp) * mask).sum())
+                    from atomrl.workers.actor_worker import AtomActorWorker
+
+                    delta = (rlp - token_lp) * mask
+                    stats["rc_kl_sum"] = float(delta.sum())
                     stats["rc_kl_tok"] = tok
+                    stats.update(AtomActorWorker._mismatch_metrics(delta, mask, tok))
                 if force_on_policy and rlp is not None:
                     # NeMo-RL's definition reads the rollout as reported: an
                     # exact 0.0 the fill took for a gap may be a real mismatch.

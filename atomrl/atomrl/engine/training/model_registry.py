@@ -69,6 +69,10 @@ class ModelCaps:
     # Reads a packed stream as one sequence (ignores cu_seqlens); constrains
     # sequence alignment and CP shard layout.
     packed_stream_is_single_sequence: bool = False
+    # R3: the model's forward takes the microbatch's rollout routes as a tensor
+    # (``routes=[1, tokens, stage layers, top_k]``) instead of Megatron's
+    # RouterReplay queue, which assumes one recompute of each MoE per backward.
+    replays_routes_in_forward: bool = False
     # Splits a packed microbatch at its cu_seqlens and runs the sequences as one
     # [b, s] batch, each right-padded to the longest. Only causal computation sees
     # the padding, so this is how a single-sequence reader gets several sequences
@@ -122,6 +126,12 @@ class ModelSpec:
     # and renaming are one family decision, so they share a hook. Takes the engine
     # because the gathers are its helpers -- an intentional in-package coupling.
     export_weights: Callable[[Any], Any] | None = None
+    # A same-GPU weight sync (``weight_sync.backend: ipc_tensors``), in two hooks:
+    # ``(engine) -> [(name, tensor)]`` what this rank holds and syncs, as live views;
+    # ``(engine, bucket_bytes) -> Iterator[[(name, tensor)]]`` the other pipeline
+    # stages' share, received onto this rank's GPU a bucket at a time (collective).
+    export_local_weights: Callable[[Any], Any] | None = None
+    export_peer_weight_rounds: Callable[[Any, int], Any] | None = None
     # Override the expert check for a family whose config does not state the count
     # in any spelling ``hf_num_experts`` knows. ``None`` uses the count, which is
     # what every current family wants.

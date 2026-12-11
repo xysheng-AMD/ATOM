@@ -181,6 +181,19 @@ def quantize_native_group(weight, rows: int, fp8_dtype, generator=None):
     return q.view(n, k), scale.to(torch.float8_e8m0fnu)
 
 
+def _native_group_fp8(module) -> bool:
+    """An FP8 weight in ``native_a8_group_rows`` x 32 blocks with E8M0 scales (DeepSeek-V4.1's
+    linears); W4A8 FP4 weights carry the same attribute, packed into another dtype."""
+    import torch
+
+    weight = getattr(module, "weight", None)
+    return (
+        getattr(module, "native_a8_group_rows", None) is not None
+        and weight is not None
+        and weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    )
+
+
 def _sleep_keeps_weights() -> bool:
     return os.environ.get("ATOMRL_ATOM_SLEEP_KEEPS_WEIGHTS", "0") in (
         "1",
@@ -331,6 +344,30 @@ def rank_shard(tensor, shape: tuple, rank: int, world: int):
     )
 
 
+def loaded_shard(module, param, tensor):
+    """This rank's part of a full ``tensor`` laid out as the module's loader lays a checkpoint
+    out: ATOM pads some TP shards past an even split (DeepSeek-V4.1's shared-expert down
+    projection at TP8, 288 -> 320 columns, zeros behind), which only its ``weight_loader``
+    knows. A full-precision buffer of the parameter's shape, as ATOM's packed FP8 path uses.
+    """
+    import torch
+
+    loader = getattr(module, "weight_loader", None)
+    if loader is None:
+        raise ValueError(
+            f"a {tuple(tensor.shape)} weight does not shard onto {tuple(param.shape)} and its module has no loader"
+        )
+    buf = torch.nn.Parameter(
+        torch.zeros(param.shape, dtype=torch.float32, device=tensor.device),
+        requires_grad=False,
+    )
+    process = getattr(param, "weight_loader_process", None)
+    if process is not None:
+        buf.weight_loader_process = process
+    loader(buf, tensor.float())
+    return buf.data
+
+
 class _ResolvesToRunner(type):
     """Class-level lookups on the factory answer for the runner it builds.
 
@@ -401,9 +438,16 @@ class NoCustomARModelRunner(metaclass=_ResolvesToRunner):
                 # through sleep, only the weights move, and the graphs the weight release dropped
                 # were never recaptured -- the first decode after a wake replayed one that was
                 # gone (KeyError (None, (64, 0)) in `region_graph.replay`).
+                # An ATOM that frees and rebuilds those pools itself sets `_kv_cache_num_blocks` at
+                # the release and clears it at the rebuild, and recaptures on its own path. One that
+                # keeps them (`Config.sleep_keeps_kv_cache`) sets nothing and recaptures after the
+                # KV wake, once the sync has allocated the weights (`allocate_weights_on_sync`).
                 pools_stayed = (
                     getattr(self, "kv_cache", None) is None
-                    and getattr(self, "_kv_cache_num_blocks", None) is None
+                    and not hasattr(self, "_kv_cache_num_blocks")
+                    and not getattr(
+                        getattr(self, "config", None), "sleep_keeps_kv_cache", False
+                    )
                 )
                 weights_back = not (
                     getattr(self, "_weights_offloaded", False)
@@ -418,25 +462,35 @@ class NoCustomARModelRunner(metaclass=_ResolvesToRunner):
                     return recapture_cudagraphs(self)
                 return super()._recapture_cudagraphs_if_needed()
 
-            def _requantize_fp8_weight(self, module, param_name, param, tensor) -> None:
+            def _requantized_on_sync(self, module, name, param) -> bool:
+                # ATOM main refuses a whole sync before its first write when a parameter's FP8
+                # layout is not in its own table, which has no native group32.
+                if _native_group_fp8(module) and name in ("weight", "weight_scale"):
+                    return True
+                return super()._requantized_on_sync(module, name, param)
+
+            def _requantize_fp8_weight(self, module, param_name, param, tensor) -> bool:
                 # ATOM's own knows per_1x128, per-tensor and per-token, and for any
                 # other layout -- a native group32 weight, every FP8 linear of
                 # DeepSeek-V4.1 -- writes nothing while the update is counted.
-                rows = getattr(module, "native_a8_group_rows", None)
-                if rows is None:
+                if not _native_group_fp8(module):
                     return super()._requantize_fp8_weight(
                         module, param_name, param, tensor
                     )
-                tensor = rank_shard(
-                    tensor, tuple(param.shape), self.rank, self.world_size
-                )
+                try:
+                    tensor = rank_shard(
+                        tensor, tuple(param.shape), self.rank, self.world_size
+                    )
+                except ValueError:
+                    tensor = loaded_shard(module, param, tensor.to(self.device))
                 q, scale = quantize_native_group(
-                    tensor.to(self.device), rows, param.dtype
+                    tensor.to(self.device), module.native_a8_group_rows, param.dtype
                 )
                 # the scale rides on the weight's fence, as in ATOM's per_1x128 path
                 self._copy_into_param(param, q)
                 module.weight_scale.data.copy_(scale.view(module.weight_scale.dtype))
                 self._post_process_fp8_weight(module, param)
+                return True  # ATOM main credits the weight and its scale only when told
 
             def _setup_device_and_distributed(self, rank, config):
                 _dbg2 = os.environ.get("ATOMRL_DEBUG", "0") in ("1", "true", "True")

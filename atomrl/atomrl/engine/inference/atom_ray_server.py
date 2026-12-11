@@ -88,6 +88,13 @@ def atom_finish_reason(reason: Any) -> str | None:
     return reason
 
 
+def _routes(out: Any) -> dict[str, Any]:
+    """An ATOM result's routed experts (``enable_return_routed_experts``), under the key the
+    trainer's R3 reads: int16 ``[prompt + completion - 1, layers, top_k]``."""
+    routes = out.get("routed_experts") if isinstance(out, dict) else None
+    return {} if routes is None else {"routed_experts": routes}
+
+
 class ATOMRayServer:
     """Ray actor hosting one ATOM AsyncLLMEngine on a colocated GPU."""
 
@@ -419,6 +426,7 @@ class ATOMRayServer:
                     "finish_reason": atom_finish_reason(
                         out.get("finish_reason") if isinstance(out, dict) else None
                     ),
+                    **_routes(out),
                 }
             )
         return results
@@ -474,6 +482,7 @@ class ATOMRayServer:
                         [float(x) for x in logprobs] if logprobs is not None else None
                     ),
                     "finish_reason": atom_finish_reason(out.get("finish_reason")),
+                    **_routes(out),
                 }
             )
         return results
@@ -589,6 +598,36 @@ class ATOMRayServer:
             else:
                 self._update_weights_from_ipc_sync(version)
         self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
+        return True
+
+    async def begin_ipc_tensor_sync(self) -> bool:
+        """Open a same-GPU sync (``weight_sync.backend: ipc_tensors``): each runner writes, from
+        the trainer's own memory on its GPU, the tensors of the rounds `push_ipc_tensor_round`
+        hands over, until `end_ipc_tensor_sync`."""
+        from atomrl.engine.inference.atom_ipc_tensor_sync import IpcTensorSync
+
+        if self.engine is None:
+            raise RuntimeError(
+                "ATOMRayServer.launch() must be called before weight sync."
+            )
+        if getattr(self, "_ipc_tensor_sync", None) is not None:
+            raise RuntimeError("an IPC tensor weight sync is already open")
+        self._ipc_tensor_sync = IpcTensorSync(self.engine.core_mgr)
+        return True
+
+    async def push_ipc_tensor_round(self, handles: dict) -> bool:
+        """One round, ``{device_key: [(name, handle)]}``; returns once every runner wrote it."""
+        self._ipc_tensor_sync.push(handles)
+        return True
+
+    async def end_ipc_tensor_sync(self) -> int:
+        sync, self._ipc_tensor_sync = self._ipc_tensor_sync, None
+        return sync.finish()
+
+    async def abort_ipc_tensor_sync(self) -> bool:
+        sync, self._ipc_tensor_sync = getattr(self, "_ipc_tensor_sync", None), None
+        if sync is not None:
+            sync.abort()
         return True
 
     def _get_zmq_handle(self) -> str:

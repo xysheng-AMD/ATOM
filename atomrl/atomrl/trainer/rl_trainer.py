@@ -931,6 +931,51 @@ class RLTrainer:
             len(stats),
         )
 
+    def _offloads_params_for_rollout(self) -> bool:
+        meg = getattr(
+            getattr(self.config.policy, "training", None), "megatron_cfg", None
+        )
+        return (
+            bool(getattr(meg, "offload_params_during_rollout", False))
+            and self._actor_wg is not None
+            and getattr(self, "_rollout_wg", None) is None
+        )
+
+    def _offload_actor_params(self) -> None:
+        """Park the actors' parameters in host memory for a colocated rollout
+        (``megatron_cfg.offload_params_during_rollout``) and hand the device memory back.
+        """
+        if not self._offloads_params_for_rollout() or getattr(
+            self, "_actor_params_parked", False
+        ):
+            return
+        updated = getattr(self, "_updated_step", None)
+        if updated is not None and updated == getattr(self, "global_step", None):
+            self._updated_step = None
+            for cb in getattr(self, "callbacks", ()):
+                cb.on_params_parking(self, updated)
+        stats = self._actor_wg.execute_all_sync("offload_params")
+        self._actor_params_parked = True
+        self._release_actor_cached_memory()
+        logger.info(
+            "Offloaded actor parameters: %.2f GiB over %d ranks.",
+            sum(s.get("param_bytes_offloaded", 0.0) for s in stats) / (1 << 30),
+            len(stats),
+        )
+
+    def _onload_actor_params(self) -> None:
+        if not self._offloads_params_for_rollout() or not getattr(
+            self, "_actor_params_parked", False
+        ):
+            return
+        self._actor_params_parked = False
+        stats = self._actor_wg.execute_all_sync("onload_params")
+        logger.info(
+            "Onloaded actor parameters: %.2f GiB over %d ranks.",
+            sum(s.get("param_bytes_onloaded", 0.0) for s in stats) / (1 << 30),
+            len(stats),
+        )
+
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
     ) -> None:
@@ -981,6 +1026,12 @@ class RLTrainer:
         extra = getattr(atom_cfg, "engine_kwargs", {}) or {}
         if extra:
             engine_kwargs.update(dict(extra))
+        if (
+            bool(getattr(self.config.moe.r3, "enabled", False))
+            or self._r3_rollout_replay
+        ):
+            # ATOM attaches each result's routed experts (`routed_experts`, the vLLM contract).
+            engine_kwargs["enable_return_routed_experts"] = True
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
         if colocation_wg is not self._actor_wg:
@@ -1215,9 +1266,9 @@ class RLTrainer:
                 raw_routes = res.get("routed_experts")
                 if raw_routes is None:
                     raise RuntimeError(
-                        "moe.r3.enabled=true but vLLM returned no routed_experts. "
-                        "The rollout image must include the MILES vLLM patch and "
-                        "enable_return_routed_experts support."
+                        "moe.r3.enabled=true but the rollout returned no routed_experts. "
+                        "vLLM needs the MILES patch, ATOM enable_return_routed_experts "
+                        "(and, on DeepSeek-V4.1, enable_decoder_swa_bounded_replay off)."
                     )
                 routes = torch.as_tensor(raw_routes)
                 expected = len(p_ids) + len(g_ids) - 1
@@ -1226,7 +1277,7 @@ class RLTrainer:
                     routes = routes[:expected]
                 if routes.ndim != 3 or routes.shape[0] != expected:
                     raise ValueError(
-                        "vLLM routed_experts shape mismatch: expected "
+                        "rollout routed_experts shape mismatch: expected "
                         f"[{expected}, num_layers, top_k], got {tuple(routes.shape)}"
                     )
                 response_routes.append(routes.to(dtype=torch.int16, device="cpu"))
@@ -1555,10 +1606,13 @@ class RLTrainer:
         if backend == "shared_folder":
             self._sync_weights_safetensors(mgr)
             return
+        if backend == "ipc_tensors":
+            self._sync_weights_ipc_tensors(mgr)
+            return
         if backend != "auto":
             raise ValueError(
                 f"Unsupported weight_sync.backend={backend!r}; "
-                "expected auto, shared_folder, or rdma"
+                "expected auto, shared_folder, rdma, or ipc_tensors"
             )
 
         fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
@@ -1715,9 +1769,110 @@ class RLTrainer:
                     "\n        ".join(_fmt(r) for r in send_results),
                     "\n        ".join(_fmt(r) for r in recv_results),
                 )
-        # 3) wake KV cache so the next rollout can run.
+        # 3) wake KV cache so the next rollout can run, into what the actors' parameters held.
+        self._offload_actor_params()
         if sleeping:
             rollout_engine.wake(tags=["kv_cache"])
+
+    def _sync_weights_ipc_tensors(self, mgr) -> None:
+        """Colocated sync without copies: every rollout rank writes, straight from the trainer's
+        memory on its own GPU, what the trainer rank there holds (one round), then the other
+        pipeline stages' share, which the trainer ranks receive over their PP group a bucket at
+        a time (one round each; a round's buffers go once every engine has written it). Each
+        rollout engine takes the same rounds and writes the tensors of its own GPUs."""
+        import ray
+
+        rollout_engine = self._ray_vllm_engine
+        sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
+        # The handles are of the actors' own parameters, so they have to be on the device: a sync
+        # right after a validation rollout (`val_before_train`) finds them still parked.
+        self._onload_actor_params()
+        if sleeping:
+            self._release_actor_grad_buffers()
+            self._release_actor_cached_memory()
+            rollout_engine.wake(tags=["weights"])
+            self._log_actor_free_memory("after the rollout weights wake")
+        bucket_mb = int(self.config.weight_sync.bucket_size_mb)
+        t0 = time.perf_counter()
+
+        def merged(replies: list[dict]) -> dict:
+            return {r["device"]: r["handles"] for r in replies if r["handles"]}
+
+        ray.get([s.begin_ipc_tensor_sync.remote() for s in mgr.servers])
+        try:
+            replies = self._actor_wg.execute_all_sync("ipc_tensor_handles_local")
+            moved = sum(r["bytes"] for r in replies)
+            ray.get(
+                [s.push_ipc_tensor_round.remote(merged(replies)) for s in mgr.servers]
+            )
+            rounds = 1
+            while True:
+                replies = self._actor_wg.execute_all_sync(
+                    "ipc_tensor_handles_peer_round", bucket_mb=bucket_mb
+                )
+                if all(r["done"] for r in replies):
+                    break
+                if any(r["done"] for r in replies):
+                    raise RuntimeError(
+                        "trainer ranks ran out of peer rounds at different points"
+                    )
+                if any(r["handles"] for r in replies):
+                    ray.get(
+                        [
+                            s.push_ipc_tensor_round.remote(merged(replies))
+                            for s in mgr.servers
+                        ]
+                    )
+                    rounds += 1
+                moved += sum(r["bytes"] for r in replies)
+                self._actor_wg.execute_all_sync("release_ipc_round")
+        except BaseException:
+            self._actor_wg.execute_all_sync("abort_ipc_rounds")
+            ray.get([s.abort_ipc_tensor_sync.remote() for s in mgr.servers])
+            raise
+        self._actor_wg.execute_all_sync("release_ipc_round")
+        written = ray.get([s.end_ipc_tensor_sync.remote() for s in mgr.servers])
+        self._last_weight_sync_metrics = {
+            "timing/weight_sync_ipc_tensors_s": time.perf_counter() - t0,
+            "weight_sync/bytes": float(moved),
+            "weight_sync/ipc_tensor_rounds": float(rounds),
+        }
+        logger.info(
+            "Weight sync (IPC tensors): %.1f GB in %d rounds, %.1fs; params written per runner: %s",
+            moved / 1e9,
+            rounds,
+            time.perf_counter() - t0,
+            written,
+        )
+        self._log_actor_free_memory("after the IPC tensor sync")
+        if sleeping and bool(
+            getattr(self.config.weight_sync, "wake_kv_before_offload", False)
+        ):
+            rollout_engine.wake(tags=["kv_cache"])
+            self._log_actor_free_memory("after the KV wake")
+            self._offload_actor_params()
+            return
+        self._offload_actor_params()
+        self._log_actor_free_memory("after parking the parameters")
+        if sleeping:
+            rollout_engine.wake(tags=["kv_cache"])
+            self._log_actor_free_memory("after the KV wake")
+
+    def _log_actor_free_memory(self, when: str) -> None:
+        """Under ATOMRL_MEM_DIAG, the free device memory the actors' cards report."""
+        if (
+            os.environ.get("ATOMRL_MEM_DIAG", "0") not in ("1", "true", "True")
+            or self._actor_wg is None
+        ):
+            return
+        free = [s["free_gib"] for s in self._actor_wg.execute_all_sync("cuda_mem_info")]
+        logger.info(
+            "MEMDIAG device free %s: min %.1f, max %.1f GiB over %d ranks",
+            when,
+            min(free),
+            max(free),
+            len(free),
+        )
 
     def _sync_weights_rdma(self, mgr) -> None:
         """Broadcast HF-named BF16 buckets directly over a persistent RCCL group."""
@@ -1730,6 +1885,9 @@ class RLTrainer:
         rollout_engine = self._ray_vllm_engine
         sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
         if sleeping:
+            # as in the IPC path: the gradient buffers go before the weights wake into the room
+            self._release_actor_grad_buffers()
+            self._release_actor_cached_memory()
             rollout_engine.wake(tags=["weights"])
 
         version = int(self.global_step) + 1
@@ -1820,6 +1978,7 @@ class RLTrainer:
                 if k.startswith("timing/weight_sync_rdma_")
             ),
         )
+        self._offload_actor_params()
         if sleeping:
             rollout_engine.wake(tags=["kv_cache"])
 
@@ -1873,7 +2032,10 @@ class RLTrainer:
         )
 
         if sleeping:
-            # What training left cached is the room the rollout's weights wake into.
+            # The weights are in sync_dir now: what training holds -- gradient buffers, and with
+            # offload_params_during_rollout the parameters -- is the room the rollout's wake into.
+            self._release_actor_grad_buffers()
+            self._offload_actor_params()
             self._actor_wg.execute_all_sync("free_cached_memory")
             rollout_engine.wake(tags=["weights"])
         if separated and backend != "shared_folder":
@@ -1902,6 +2064,7 @@ class RLTrainer:
                 1.0 if backend == "shared_folder" else 0.0
             ),
         }
+        self._offload_actor_params()
         if sleeping:
             rollout_engine.wake(tags=["kv_cache"])
 
@@ -2179,10 +2342,15 @@ class RLTrainer:
                 # nothing, and loading leaves its staging in their cache.
                 self._release_actor_grad_buffers()
                 self._release_actor_cached_memory()
+            self._offload_actor_params()
             self._setup_ray_vllm_rollout(model_name, vcfg)
             self._atom_engine = None
         elif self._ray_use_atom:
+            # ATOM sizes its KV from what the device has free, so the same goes for it.
+            if self._rollout_wg is None:
+                self._release_actor_grad_buffers()
             self._release_actor_cached_memory()
+            self._offload_actor_params()
             self._setup_ray_atom_rollout(model_name, vcfg, atom_cfg)
             self._atom_engine = None
         else:
@@ -5959,6 +6127,7 @@ class RLTrainer:
                 )
                 # free rollout KV so the FSDP training pass has GPU headroom.
                 self._ray_vllm_engine.sleep()
+                self._onload_actor_params()
             else:
                 prompts, ground_truths = self._get_batch_prompts(step)
                 sequences, seq_mask, prompt_lengths = self._rollout_with_atom(
@@ -6225,6 +6394,7 @@ class RLTrainer:
             self._insight_span(
                 insight_stages.STAGE_UPDATE_ACTOR, train_t0, train_time, step
             )
+            self._updated_step = step
 
             # verl-aligned GLOBAL token-weighted KL (Σkl / Σtok), not a mean of
             # per-sequence means (which over-weights short/outlier seqs and makes

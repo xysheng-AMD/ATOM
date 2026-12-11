@@ -209,8 +209,30 @@ class MegatronMoE(nn.Module):
         )
         return probs, routing_map
 
-    def forward(self, x: Tensor) -> Tensor:
-        out, bias = self.layer(x.transpose(0, 1).contiguous())
+    def forward(self, x: Tensor, routes: Tensor | None = None) -> Tensor:
+        """`routes` [b, s, top_k] (the rollout's expert ids, R3) makes the router pick those
+        experts for this call; their weights still come from the router's scores. Given with
+        every call, recomputations included, so no queue has to match the number of forwards.
+        """
+        replay = None
+        if routes is not None:
+            from megatron.core.transformer.moe.router_replay import RouterReplayAction
+
+            replay = getattr(self.layer.router, "router_replay", None)
+            if replay is None:
+                raise RuntimeError(
+                    "routes given to a MoE built without moe_enable_routing_replay"
+                )
+            # Megatron's router flattens [s, b, d] s-major; these are [b, s, k].
+            replay.target_topk_idx = (
+                routes.transpose(0, 1).reshape(-1, routes.shape[-1]).to(torch.int64)
+            )
+            replay.router_replay_action = RouterReplayAction.REPLAY_FORWARD
+        try:
+            out, bias = self.layer(x.transpose(0, 1).contiguous())
+        finally:
+            if replay is not None:
+                replay.router_replay_action, replay.target_topk_idx = None, None
         dispatcher = getattr(self.layer, "token_dispatcher", None)
         for name in _DISPATCH_STATE:
             if getattr(dispatcher, name, None) is not None:

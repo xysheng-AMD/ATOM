@@ -684,6 +684,47 @@ def test_the_dsv41_stable_topk_reaches_the_engine(value, want) -> None:
     assert engine_config["dsv41_stable_topk"] is want
 
 
+@pytest.mark.parametrize(
+    "key", ["dsv41_train_routed_experts", "moe_router_freeze_gate"]
+)
+@pytest.mark.parametrize("value,want", [(None, False), (True, True)])
+def test_full_parameter_switches_reach_the_engine(key, value, want) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {key: value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config[key] is want
+
+
+@pytest.mark.parametrize("value,want", [(None, True), (False, False)])
+def test_the_expert_sync_switch_reaches_the_engine(value, want) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"dsv41_sync_routed_experts": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["dsv41_sync_routed_experts"] is want
+
+
+def test_the_expert_optimizer_stream_reaches_the_engine() -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    stream = {"dir": "/mnt/x", "master": "host"}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": {"expert_optimizer_stream": stream}}, {}
+    )
+
+    assert engine_config["expert_optimizer_stream"] == stream
+
+
 @pytest.mark.parametrize("value,want", [(None, True), (False, False)])
 def test_the_dsv41_part_recompute_reaches_the_engine(value, want) -> None:
     worker = object.__new__(AtomActorWorker)

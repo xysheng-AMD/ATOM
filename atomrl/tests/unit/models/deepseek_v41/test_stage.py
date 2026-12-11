@@ -258,6 +258,55 @@ def test_autograd_keeps_nothing_of_the_indexer_scores(model):
     assert shapes and not indexer
 
 
+class _RecordingFFN(torch.nn.Module):
+    """An FFN that keeps the routes each of its calls was given."""
+
+    def __init__(self, dim, calls):
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.ones(dim))
+        self.calls = calls
+
+    def forward(self, x, routes=None):
+        self.calls.append(routes)
+        return x * self.scale
+
+
+@pytest.mark.parametrize("parts", [True, False])
+def test_every_forward_of_a_layers_ffn_replays_that_layers_routes(model, parts):
+    """R3 under per-layer recompute: the routes travel as a checkpoint input, so the forward and
+    each recompute in the backward (two with part checkpoints) see the same ones, whatever ran
+    in between."""
+    calls = {}
+    cfg = model.cfg
+    stage = DSV41Model(
+        cfg,
+        token_map=model.hasher.token_map,
+        recompute=True,
+        recompute_parts=parts,
+        ffn=lambda spec: _RecordingFFN(cfg.dim, calls.setdefault(spec.layer, [])),
+    )
+    with torch.no_grad():
+        _init(stage, 0)
+    routes = torch.randint(
+        0,
+        8,
+        (2, SEQLEN, len(stage.layers), 6),
+        generator=torch.Generator().manual_seed(3),
+    )
+
+    _backward(stage(_ids(4), routes=routes), 5)
+
+    assert sorted(calls) == list(range(len(stage.layers)))
+    for i, layer_calls in calls.items():
+        assert len(layer_calls) == (3 if parts else 2)
+        assert all(torch.equal(r, routes[:, :, i]) for r in layer_calls), i
+
+
+def test_routes_must_cover_the_stages_layers(model):
+    with pytest.raises(ValueError, match="routes for 3 layers given to a stage of 8"):
+        model(_ids(1), routes=torch.zeros(2, SEQLEN, 3, 6, dtype=torch.long))
+
+
 def test_a_stage_holds_only_its_layers_under_their_model_numbers(model):
     last = DSV41Stage(model.cfg, 4, 8)
     names = set(last.state_dict())

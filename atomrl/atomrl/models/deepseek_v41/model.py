@@ -610,17 +610,27 @@ class Block(nn.Module):
         h, attn_pre, post, comb = self._mix_pre("attn", x, pre_mix)
         return self._post(self.attn(self.attn_norm(h), shared), x, post, comb), attn_pre
 
-    def ffn_part(self, x: Tensor, attn_pre: Tensor) -> tuple[Tensor, Tensor]:
+    def ffn_part(
+        self, x: Tensor, attn_pre: Tensor, routes: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """`routes` [b, s, top_k]: the experts to replay (R3), for an `ffn` that takes them."""
         h, ffn_pre, post, comb = self._mix_pre("ffn", x, attn_pre)
-        return self._post(self.ffn(self.ffn_norm(h)), x, post, comb), ffn_pre
+        return self._post(self._ffn(self.ffn_norm(h), routes), x, post, comb), ffn_pre
+
+    def _ffn(self, x: Tensor, routes: Tensor | None) -> Tensor:
+        return self.ffn(x) if routes is None else self.ffn(x, routes)
 
     def forward(
-        self, x: Tensor, pre_mix: Tensor, shared: SharedAttention
+        self,
+        x: Tensor,
+        pre_mix: Tensor,
+        shared: SharedAttention,
+        routes: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         if ops.fused_mhc_active():
-            return self._forward_seams(x, pre_mix, shared)
+            return self._forward_seams(x, pre_mix, shared, routes)
         x, attn_pre = self.attn_part(x, pre_mix, shared)
-        return self.ffn_part(x, attn_pre)
+        return self.ffn_part(x, attn_pre, routes)
 
     def _seam(
         self, side: str, residual: Tensor, pre_mix: Tensor, norm: RMSNorm, **owed
@@ -652,7 +662,11 @@ class Block(nn.Module):
         )
 
     def _forward_seams(
-        self, x: Tensor, pre_mix: Tensor, shared: SharedAttention
+        self,
+        x: Tensor,
+        pre_mix: Tensor,
+        shared: SharedAttention,
+        routes: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """`forward` through the seams: the attention's post folds into the FFN's seam; the FFN's
         is applied here, so the next layer (and its Engram) reads a settled residual."""
@@ -669,7 +683,7 @@ class Block(nn.Module):
             post_mix=post,
             combination=comb,
         )
-        return self._post(self.ffn(normed), residual, post, comb), ffn_pre
+        return self._post(self._ffn(normed, routes), residual, post, comb), ffn_pre
 
 
 SHARED_FIELDS = ("compress_kv", "index_k", "topk_idxs", "candidates")
@@ -728,12 +742,17 @@ def unpack_stream(packed: Tensor) -> tuple[Tensor, Tensor]:
 
 
 def _run_layer(
-    layer: Block, hashes: Tensor | None, h: Tensor, pre_mix: Tensor, *fields
+    layer: Block,
+    hashes: Tensor | None,
+    routes: Tensor | None,
+    h: Tensor,
+    pre_mix: Tensor,
+    *fields,
 ):
     shared = SharedAttention(*fields)
     if layer.engram is not None:
         h = layer.engram(h, hashes[:, :, layer.engram.hash_index, :])
-    h, pre_mix = layer(h, pre_mix, shared)
+    h, pre_mix = layer(h, pre_mix, shared, routes)
     return (h, pre_mix, *(getattr(shared, f) for f in SHARED_FIELDS))
 
 
@@ -748,21 +767,30 @@ def _run_attn(layer: Block, h: Tensor, pre_mix: Tensor, *fields):
 
 
 def _recompute_layer(
-    layer: Block, hashes: Tensor | None, h: Tensor, pre_mix: Tensor, *fields
+    layer: Block,
+    hashes: Tensor | None,
+    routes: Tensor | None,
+    h: Tensor,
+    pre_mix: Tensor,
+    *fields,
 ):
     """`_run_layer` under the layer's reentrant checkpoint: run first without grad, then again
     with grad in the layer's backward, where each part (Engram, the attention half, the FFN
     half) runs under a checkpoint of its own -- the backward holds one part's activations at a
     time rather than the layer's (~98 GB at 64K positions). The sources' tensors leave the
-    attention half as outputs, so the later layers' gradients still reach them."""
+    attention half as outputs, so the later layers' gradients still reach them. The replayed
+    `routes` go in as an input like the rest, so every forward of the FFN picks the same experts.
+    """
     if not torch.is_grad_enabled():
-        return _run_layer(layer, hashes, h, pre_mix, *fields)
+        return _run_layer(layer, hashes, routes, h, pre_mix, *fields)
     if layer.engram is not None:
         h = checkpoint(_run_engram, layer, hashes, h, use_reentrant=True)
     h, attn_pre, *fields = checkpoint(
         _run_attn, layer, h, pre_mix, *fields, use_reentrant=True
     )
-    h, pre_mix = checkpoint(Block.ffn_part, layer, h, attn_pre, use_reentrant=True)
+    h, pre_mix = checkpoint(
+        Block.ffn_part, layer, h, attn_pre, routes, use_reentrant=True
+    )
     return (h, pre_mix, *fields)
 
 
@@ -858,11 +886,17 @@ class DSV41Stage(nn.Module):
         input_ids: Tensor,
         stream: Tensor | None = None,
         return_hidden: bool = False,
+        routes: Tensor | None = None,
     ) -> Tensor:
         """input_ids [b, s] (every stage: Engram hashes them); `stream` is the previous stage's
         output. Returns fp32 logits [b, s, vocab] from the last stage -- or with `return_hidden`
         the fp32 hidden states [b, s, dim] the head projects, for a caller that applies
-        `head.weight` itself a chunk of positions at a time."""
+        `head.weight` itself a chunk of positions at a time. `routes` [b, s, this stage's layers,
+        top_k] are the experts each of its layers replays (R3), in layer order."""
+        if routes is not None and routes.shape[2] != len(self.layers):
+            raise ValueError(
+                f"routes for {routes.shape[2]} layers given to a stage of {len(self.layers)}"
+            )
         if self.pre_process:
             h = self.embed(input_ids).unsqueeze(2).repeat(1, 1, self.cfg.hc_mult, 1)
             pre_mix = h.new_zeros(*h.shape[:2], self.cfg.hc_mult, dtype=torch.float32)
@@ -875,7 +909,8 @@ class DSV41Stage(nn.Module):
             h, pre_mix = unpack_stream(stream)
         hashes = self.hasher(input_ids) if self.hasher is not None else None
         fields = (None,) * len(SHARED_FIELDS)
-        for key, layer in self.layers.items():
+        for i, (key, layer) in enumerate(self.layers.items()):
+            r = None if routes is None else routes[:, :, i]
             if (
                 key == self.grad_from
                 and torch.is_grad_enabled()
@@ -885,10 +920,10 @@ class DSV41Stage(nn.Module):
             if self.recompute and torch.is_grad_enabled():
                 run = _recompute_layer if self.recompute_parts else _run_layer
                 h, pre_mix, *fields = checkpoint(
-                    run, layer, hashes, h, pre_mix, *fields, use_reentrant=True
+                    run, layer, hashes, r, h, pre_mix, *fields, use_reentrant=True
                 )
             else:
-                h, pre_mix, *fields = _run_layer(layer, hashes, h, pre_mix, *fields)
+                h, pre_mix, *fields = _run_layer(layer, hashes, r, h, pre_mix, *fields)
         if not self.post_process:
             return pack_stream(h, pre_mix)
         h = self.norm(Block.hc_pre(h, pre_mix)).float()

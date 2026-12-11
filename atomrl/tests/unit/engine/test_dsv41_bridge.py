@@ -57,6 +57,7 @@ def test_v41_builds_its_own_model_and_batches_a_microbatch_by_padding():
     assert spec.caps.pads_packed_sequences is True
     assert spec.caps.packed_stream_is_single_sequence is True
     assert spec.caps.requires_pipeline_forward is True
+    assert spec.caps.replays_routes_in_forward is True
     assert spec.build_layer_spec is None and spec.sequence_alignment is None
 
 
@@ -92,6 +93,76 @@ def test_only_expert_and_pipeline_parallelism(parallel):
         dsv41.build_dsv41_config(V41_RELEASE["text_config"], {}, **sizes)
 
 
+def _stage_with_named_parts():
+    stage = torch.nn.Module()
+    names = [
+        "layers.0.ffn.layer.experts.linear_fc1.weight0",
+        "layers.0.ffn.layer.experts.linear_fc2.weight0",
+        "layers.0.ffn.layer.router.weight",
+        "layers.0.ffn.layer.shared_experts.linear_fc1.weight",
+        "layers.0.attn.indexer.wq_b.weight",
+        "layers.0.attn.wq_a.weight",
+        "head.weight",
+    ]
+    for name in names:
+        *path, leaf = name.split(".")
+        module = stage
+        for part in path:
+            if not hasattr(module, part):
+                module.add_module(part, torch.nn.Module())
+            module = getattr(module, part)
+        module.register_parameter(leaf, torch.nn.Parameter(torch.zeros(1)))
+    return stage
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_the_routed_experts_train_only_when_asked(full):
+    stage = _stage_with_named_parts()
+    dsv41.freeze_untrained(stage, {"dsv41_train_routed_experts": True} if full else {})
+
+    trained = {n for n, p in stage.named_parameters() if p.requires_grad}
+    experts = {
+        "layers.0.ffn.layer.experts.linear_fc1.weight0",
+        "layers.0.ffn.layer.experts.linear_fc2.weight0",
+    }
+    rest = {
+        "layers.0.ffn.layer.router.weight",
+        "layers.0.ffn.layer.shared_experts.linear_fc1.weight",
+        "layers.0.attn.wq_a.weight",
+        "head.weight",
+    }
+    assert trained == (experts | rest if full else rest)
+
+
+def test_freezing_never_thaws_what_megatron_froze():
+    stage = _stage_with_named_parts()
+    router = dict(stage.named_parameters())["layers.0.ffn.layer.router.weight"]
+    router.requires_grad_(False)
+    dsv41.freeze_untrained(stage, {"dsv41_train_routed_experts": True})
+    assert not router.requires_grad
+
+
+@pytest.mark.parametrize(
+    "ec,want", [({}, False), ({"moe_router_freeze_gate": True}, True)]
+)
+def test_the_router_gate_freezes_through_megatrons_own_flag(monkeypatch, ec, want):
+    from atomrl.engine.training.bridges import dsv4
+    from atomrl.models.deepseek_v41 import config as v41_config
+    from atomrl.models.deepseek_v41 import megatron_moe
+    from tests.unit.models.deepseek_v41.test_model_vs_reference import _config
+    from tests.unit.models.deepseek_v41.test_stage import _rows
+
+    seen = {}
+    monkeypatch.setattr(dsv4, "_require_dsv4_megatron", lambda: None)
+    monkeypatch.setattr(
+        v41_config.DSV41Config, "from_hf", staticmethod(lambda hf: _config(_rows()))
+    )
+    monkeypatch.setattr(megatron_moe, "moe_config", lambda cfg, **kw: seen.update(kw))
+    dsv41.build_dsv41_config({}, ec, tp=1, pp=1, cp=1, ep=8, etp=1, sp=False)
+    assert seen["moe_router_freeze_gate"] is want
+    assert seen["freeze_e_score_correction_bias"] is True
+
+
 def test_stages_split_the_layers_evenly():
     assert [dsv41.stage_layers(40, 2, r) for r in range(2)] == [(0, 20), (20, 40)]
 
@@ -116,7 +187,175 @@ def test_parameters_go_out_under_their_checkpoint_names():
         "stage.layers.3.ffn.layer.shared_experts.linear_fc2.weight", t
     )[0][0] == ("layers.3.ffn.shared_experts.w2.weight")
     with pytest.raises(KeyError, match="no checkpoint name"):
-        dsv41.checkpoint_names("stage.layers.3.ffn.layer.experts.linear_fc1.weight0", t)
+        dsv41.checkpoint_names("stage.layers.3.ffn.layer.router.unknown", t)
+
+
+def test_a_routed_expert_goes_out_under_the_models_expert_number():
+    t = torch.arange(12.0).view(6, 2)
+    (n1, w1), (n3, w3) = dsv41.checkpoint_names(
+        "stage.layers.3.ffn.layer.experts.linear_fc1.weight2", t, first_expert=48
+    )
+    assert (n1, n3) == (
+        "layers.3.ffn.experts.50.w1.weight",
+        "layers.3.ffn.experts.50.w3.weight",
+    )
+    assert torch.equal(w1, t[:3]) and torch.equal(w3, t[3:])
+    ((n2, w2),) = dsv41.checkpoint_names(
+        "module.stage.layers.3.ffn.layer.experts.linear_fc2.weight0", t
+    )
+    assert n2 == "layers.3.ffn.experts.0.w2.weight" and w2 is t
+
+
+def _expert_engine(monkeypatch, ep_rank, n_local=2):
+    from megatron.core import parallel_state as mpu
+
+    moe = torch.nn.Module()
+    moe.ep_rank, moe.n_local = ep_rank, n_local
+    moe.layer = torch.nn.Module()
+    moe.layer.experts = torch.nn.Module()
+    moe.layer.experts.linear_fc1 = torch.nn.Module()
+    for k in range(n_local):
+        moe.layer.experts.linear_fc1.register_parameter(
+            f"weight{k}", torch.nn.Parameter(torch.full((4, 2), float(k)))
+        )
+    block = torch.nn.Module()
+    block.ffn = moe
+    module = torch.nn.Module()
+    module.stage = torch.nn.Module()
+    module.stage.layers = torch.nn.ModuleDict({"5": block})
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+    engine = type("Engine", (), {})()
+    engine.module = module
+    return engine
+
+
+def test_a_rank_exports_its_own_experts_numbered_from_its_first(monkeypatch):
+    names = [n for n, _ in dsv41.export_dsv41(_expert_engine(monkeypatch, ep_rank=3))]
+    assert names == [
+        f"layers.5.ffn.experts.{e}.{w}.weight" for e in (6, 7) for w in ("w1", "w3")
+    ]
+
+
+def test_a_local_export_is_views_of_the_live_parameters(monkeypatch):
+    engine = _expert_engine(monkeypatch, ep_rank=1)
+    local = dsv41.export_local_dsv41(engine)
+    fc1 = dict(engine.module.named_parameters())[
+        "stage.layers.5.ffn.layer.experts.linear_fc1.weight0"
+    ]
+
+    assert [n for n, _ in local] == [
+        f"layers.5.ffn.experts.{e}.{w}.weight" for e in (2, 3) for w in ("w1", "w3")
+    ]
+    w1, w3 = local[0][1], local[1][1]
+    assert w1.untyped_storage().data_ptr() == fc1.untyped_storage().data_ptr()
+    assert (
+        w1.is_contiguous()
+        and w3.is_contiguous()
+        and w3.storage_offset() == fc1.shape[0] // 2 * fc1.shape[1]
+    )
+    with torch.no_grad():
+        fc1.add_(1.0)
+    assert torch.equal(torch.cat([w1, w3]), fc1.detach())
+
+
+def test_rounds_are_consecutive_buckets_and_a_large_tensor_goes_alone():
+    f32 = torch.float32
+    meta = [
+        ("a", (2, 2), f32),
+        ("b", (4,), f32),
+        ("c", (10,), f32),
+        ("d", (1,), torch.bfloat16),
+    ]
+    assert [[n for n, *_ in r] for r in dsv41.cut_rounds(meta, bucket_bytes=32)] == [
+        ["a", "b"],
+        ["c"],
+        ["d"],
+    ]
+    assert dsv41.cut_rounds([], 32) == []
+
+
+def test_the_peer_rounds_hand_each_stage_the_other_stages_tensors_in_lockstep(
+    monkeypatch,
+):
+    """Two stages: while one sends a bucket the other receives it; both yield once a bucket."""
+    from megatron.core import parallel_state as mpu
+
+    stage_tensors = {
+        0: [
+            ("embed.weight", torch.zeros(4, 2)),
+            ("layers.0.attn.wq_a.weight", torch.zeros(2, 2)),
+        ],
+        1: [
+            ("layers.1.attn.wq_a.weight", torch.zeros(2, 2)),
+            ("head.weight", torch.zeros(3, 2)),
+        ],
+    }
+    meta = [[(n, tuple(t.shape), t.dtype) for n, t in stage_tensors[s]] for s in (0, 1)]
+    rank = {"now": 0}
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_group", lambda: "pp")
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_rank", lambda: rank["now"])
+    monkeypatch.setattr(
+        dsv41, "_trained", lambda module, experts=True: stage_tensors[rank["now"]]
+    )
+    monkeypatch.setattr(
+        dsv41.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), meta),
+    )
+    monkeypatch.setattr(dsv41.dist, "get_global_rank", lambda group, src: src)
+    monkeypatch.setattr(
+        dsv41.dist,
+        "broadcast",
+        lambda t, src, group=None: t.fill_(7.0) if src != rank["now"] else None,
+    )
+
+    rounds = {}
+    engine = type("Engine", (), {"module": None})()
+    for r in (0, 1):
+        rank["now"] = r
+        rounds[r] = [
+            [(n, tuple(t.shape)) for n, t in got]
+            for got in dsv41.export_peer_rounds_dsv41(engine, 32)
+        ]
+    assert rounds[0] == [
+        [],
+        [],
+        [("layers.1.attn.wq_a.weight", (2, 2))],
+        [("head.weight", (3, 2))],
+    ]
+    assert rounds[1] == [
+        [("embed.weight", (4, 2))],
+        [("layers.0.attn.wq_a.weight", (2, 2))],
+        [],
+        [],
+    ]
+
+
+def test_a_sync_can_leave_the_trained_experts_out_for_bring_up(monkeypatch):
+    engine = _expert_engine(monkeypatch, ep_rank=0)
+    engine.module.stage.norm = torch.nn.Linear(2, 2, bias=False)
+    engine.engine_config = {"dsv41_sync_routed_experts": False}
+    assert [n for n, _ in dsv41.export_dsv41(engine)] == ["norm.weight"]
+
+
+def test_the_holdings_name_every_rank_that_holds_a_tensor(monkeypatch):
+    engines = [_expert_engine(monkeypatch, ep_rank=r) for r in range(2)]
+    local = [
+        [(k, tuple(t.shape), t.dtype) for k, t in dsv41._trained(e.module)]
+        for e in engines
+    ]
+
+    def all_gather_object(out, _obj):
+        out[:] = local
+
+    monkeypatch.setattr(dsv41.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dsv41.dist, "all_gather_object", all_gather_object)
+    held = dsv41.export_holdings(engines[0])
+
+    assert held["layers.5.ffn.experts.0.w1.weight"] == ((2, 2), torch.float32, [0])
+    assert held["layers.5.ffn.experts.3.w3.weight"] == ((2, 2), torch.float32, [1])
+    assert len(held) == 8
 
 
 def test_only_trained_parameters_are_exported(monkeypatch):

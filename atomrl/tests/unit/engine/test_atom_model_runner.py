@@ -42,8 +42,12 @@ class _AtomRunner:
         kv.zero_()
         return True
 
+    def _requantized_on_sync(self, module, name, param):
+        return False  # ATOM main's table: per_1x128, per-tensor, per-token
+
     def _requantize_fp8_weight(self, module, param_name, param, tensor):
         self.requantized.append(param_name)
+        return True
 
     def _copy_into_param(self, param, tensor):
         param.data.copy_(tensor)
@@ -67,6 +71,7 @@ class _AtomRunner:
 
     def _recapture_cudagraphs_if_needed(self):
         # ATOM's gate (`MemoryManagerMixin`): graphs released, not eager, and `kv_cache` back
+        self.asked_atom_to_recapture = True
         if getattr(self, "enforce_eager", True) or not getattr(
             self, "_graphs_released_for_sleep", False
         ):
@@ -206,6 +211,41 @@ def test_a_released_shared_pool_still_waits_for_atom(runner_cls, monkeypatch):
     runner.kv_cache, runner._kv_cache_num_blocks = torch.zeros(1), None
     runner._recapture_cudagraphs_if_needed()
     assert runner.captures == 1
+
+
+def test_pools_atom_released_and_rebuilt_itself_leave_the_recapture_to_atom(runner_cls):
+    """An ATOM that frees DeepSeek-V4.1's own pools at sleep and rebuilds them at wake recaptures
+    on its own path; that `kv_cache` stays unset must not read as pools that stayed."""
+    runner = runner_cls(0, None)
+    _with_model(runner)
+    runner.enforce_eager = False
+    runner._release_weights()
+    runner._kv_cache_num_blocks = 7  # `_release_kv_cache` freed the pools
+    runner._resume_weights()
+    runner._kv_cache_num_blocks = None  # and the KV wake rebuilt them
+    runner._graphs_released_for_sleep = True
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.asked_atom_to_recapture and getattr(runner, "captures", 0) == 0
+
+
+def test_pools_atom_keeps_through_sleep_leave_the_recapture_to_atom(runner_cls):
+    """`Config.sleep_keeps_kv_cache` keeps DeepSeek-V4.1's pools through sleep and leaves no
+    `_kv_cache_num_blocks`; a recapture at the weights wake would come before the sync has
+    allocated the weights (`allocate_weights_on_sync`), so it allocated them all there.
+    """
+    runner = runner_cls(0, None)
+    _with_model(runner)
+    runner.config = types.SimpleNamespace(sleep_keeps_kv_cache=True)
+    runner.enforce_eager = False
+    runner._release_weights()
+    runner._resume_weights()
+    runner._graphs_released_for_sleep = True
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.asked_atom_to_recapture and getattr(runner, "captures", 0) == 0
 
 
 def test_an_eager_runner_captures_nothing(runner_cls, monkeypatch):
@@ -384,13 +424,49 @@ def test_a_native_group_weight_is_written_with_its_scale_from_this_ranks_shard(
     runner = runner_cls(1, None, world_size=2)
     module = _native_linear(64, 64, 32)
 
-    runner._requantize_fp8_weight(module, "weight", module.weight, full)
+    wrote = runner._requantize_fp8_weight(module, "weight", module.weight, full)
 
     back = module.weight.float() * module.weight_scale.float().repeat_interleave(
         32, 0
     ).repeat_interleave(32, 1)
     assert torch.equal(back, full[64:])
+    assert (
+        wrote is True
+    )  # ATOM main counts the weight and its scale as written only then
     assert runner.post_processed == [module] and runner.requantized == []
+
+
+def test_a_shard_padded_past_an_even_split_is_laid_out_by_the_modules_loader(
+    runner_cls,
+):
+    full = _release_like(64, 128, 32, torch.Generator().manual_seed(2))
+    runner = runner_cls(1, None, world_size=2)
+    module = _native_linear(
+        64, 96, 32
+    )  # 64 columns a rank, padded to 96 as ATOM's K step does
+
+    def loader(
+        param, loaded
+    ):  # a row-parallel loader: this rank's columns in front, zeros behind
+        part = loaded.shape[1] // 2
+        param.data[:, :part].copy_(loaded[:, part:])
+
+    module.weight_loader = loader
+    wrote = runner._requantize_fp8_weight(module, "weight", module.weight, full)
+
+    back = module.weight.float() * module.weight_scale.float().repeat_interleave(
+        32, 0
+    ).repeat_interleave(32, 1)
+    assert wrote is True
+    assert torch.equal(back[:, :64], full[:, 64:]) and not back[:, 64:].any()
+
+
+def test_atom_main_lets_a_sync_through_a_native_group_fp8_linear(runner_cls):
+    runner = runner_cls(0, None)
+    module = _native_linear(64, 64, 32)
+
+    assert runner._requantized_on_sync(module, "weight", module.weight)
+    assert runner._requantized_on_sync(module, "weight_scale", module.weight_scale)
 
 
 def test_other_layouts_stay_with_atom(runner_cls):
@@ -400,6 +476,13 @@ def test_other_layouts_stay_with_atom(runner_cls):
     runner._requantize_fp8_weight(module, "weight", None, None)
 
     assert runner.requantized == ["weight"]
+    packed = _native_linear(64, 64, 32)  # W4A8: the same attribute on packed FP4 bytes
+    packed.weight = torch.nn.Parameter(
+        torch.zeros(64, 32, dtype=torch.uint8), requires_grad=False
+    )
+    assert not runner._requantized_on_sync(packed, "weight", packed.weight)
+    runner._requantize_fp8_weight(packed, "weight", packed.weight, None)
+    assert runner.requantized == ["weight", "weight"]
 
 
 def test_a_weight_that_does_not_shard_is_an_error():

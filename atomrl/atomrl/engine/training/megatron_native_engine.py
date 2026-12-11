@@ -32,7 +32,10 @@ from atomrl.core.protocol import DataProto
 
 # Registers the ModelSpec entries on MODEL_REGISTRY. Imported for the
 # side effect; resolution order is defined there, not here.
-from atomrl.engine.training import model_specs  # noqa: F401
+from atomrl.engine.training import (
+    disk_adam,
+    model_specs,  # noqa: F401
+)
 from atomrl.engine.training.base_engine import EngineRegistry
 from atomrl.engine.training.bridges import dsv4
 from atomrl.engine.training.bridges.core import (
@@ -928,7 +931,32 @@ class MegatronNativeEngine(MegatronBaseEngine):
             use_distributed_optimizer=True,
             **opt_kwargs,
         )
-        self.optimizer = get_megatron_optimizer(opt_cfg, model_chunks=[self._ddp])
+        # The expert-parallel parameters' state streamed off the GPU (``disk_adam``): at an
+        # expert-data-parallel size of 1 the distributed optimizer cannot shard it.
+        stream_cfg = ec.get("expert_optimizer_stream") or None
+        streamed = disk_adam.expert_parameters(self.module) if stream_cfg else []
+        if stream_cfg and bool(ec.get("optimizer_cpu_offload", False)):
+            raise ValueError(
+                "expert_optimizer_stream and optimizer_cpu_offload do not combine"
+            )
+        with disk_adam.hidden_from_optimizer(streamed):
+            self.optimizer = get_megatron_optimizer(opt_cfg, model_chunks=[self._ddp])
+        self._streamed_adam = None
+        if streamed:
+            self._streamed_adam = disk_adam.StreamedAdam(
+                streamed, **disk_adam.options(stream_cfg, rank=self._rank())
+            )
+            self.optimizer = disk_adam.chain_with_streamed(
+                self.optimizer, self._streamed_adam, opt_cfg
+            )
+            print(
+                f"MegatronNativeEngine[{self._rank()}]: {sum(p.numel() for p in streamed) / 1e9:.2f}B "
+                f"expert-parallel params step from streamed state, {self._streamed_adam.state_bytes / 1e9:.1f} GB "
+                f"in {len(self._streamed_adam.buckets)} buckets (master {stream_cfg.get('master', 'disk')}, "
+                f"moments {stream_cfg.get('moments', 'disk')} {stream_cfg.get('moment_dtype', 'bf16')}, "
+                f"dir {stream_cfg.get('dir')})",
+                flush=True,
+            )
 
         warmup = int(oc.get("lr_warmup_steps", 10))
         base_lr = float(oc.get("lr", 1e-6))
@@ -1623,6 +1651,18 @@ class MegatronNativeEngine(MegatronBaseEngine):
         )
         return _mem_diag_stream("weight_sync gather", gen), None
 
+    def get_local_sync_tensors(self) -> list:
+        """What this rank holds and syncs, as live views (``ModelSpec.export_local_weights``)."""
+        if self._spec.export_local_weights is None:
+            raise NotImplementedError(f"{self._spec.name} has no same-GPU weight sync")
+        return self._spec.export_local_weights(self)
+
+    def iter_peer_sync_rounds(self, bucket_bytes: int):
+        """The other pipeline stages' share, a bucket at a time (``export_peer_weight_rounds``)."""
+        if self._spec.export_peer_weight_rounds is None:
+            raise NotImplementedError(f"{self._spec.name} has no same-GPU weight sync")
+        return self._spec.export_peer_weight_rounds(self, bucket_bytes)
+
     def is_mp_src_rank_with_outputs(self) -> bool:
         """Only TP-rank 0 / CP-rank 0 on the last pipeline stage reports output.
 
@@ -1935,6 +1975,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
                 self._pad_logged = True
         tokens = torch.cat(local_ids, dim=0).view(1, local_total)
+        routes_in_forward = self._r3_enabled and self._caps.replays_routes_in_forward
+        forward_kwargs: dict = {}
         if self._r3_enabled:
             from atomrl.engine.training.megatron_r3_replay import (
                 install_replay,
@@ -1965,7 +2007,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 sequence_parallel=self._sp,
             )
             layer_tensors = [t.to(device=tokens.device) for t in layer_tensors]
-            install_replay(layer_tensors, append=self._r3_append)
+            if routes_in_forward:
+                forward_kwargs["routes"] = torch.stack(layer_tensors, dim=1).unsqueeze(
+                    0
+                )
+            else:
+                install_replay(layer_tensors, append=self._r3_append)
         # For RoPE + packed thd, Megatron derives positions from cu_seqlens and
         # CP rank; explicit position_ids are neither needed nor consumed.
         cu = (
@@ -1985,8 +2032,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
             position_ids=None,
             attention_mask=None,
             packed_seq_params=psp,
+            **forward_kwargs,
         )
-        if self._r3_enabled and self._r3_append:
+        if self._r3_enabled and self._r3_append and not routes_in_forward:
             from atomrl.engine.training.megatron_r3_replay import replay_on_recompute
 
             replay_on_recompute()
@@ -2397,6 +2445,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     agg["rc_kl_tok"] += stats["rc_kl_tok"]
                     for key in _ON_POLICY_STATS:
                         agg[key] += stats[key]
+                    for key in stats:
+                        if key.startswith("mismatch_"):
+                            agg[key] = agg.get(key, 0.0) + stats[key]
                     agg["clip_sum"] += stats["clip_sum"]
                 if bin_loss is None:
                     bin_loss = logits.sum() * 0.0
@@ -2474,12 +2525,18 @@ class MegatronNativeEngine(MegatronBaseEngine):
             logger.warning("PP optimizer.step reported update_successful=False")
         lr = self._sched_step()
         gn = float(grad_norm) if grad_norm is not None else 0.0
+        streamed = getattr(self, "_streamed_adam", None)
+        streamed_metrics = (
+            {f"streamed_adam/{k}": v for k, v in streamed.last.items()}
+            if streamed
+            else {}
+        )
 
         # Loss/KL only exist on the last pipeline stage; other stages report just
         # the (global) grad_norm/lr so the controller's metric averaging isn't
         # diluted with zeros from non-last stages.
         if not self._is_last_stage:
-            return {"grad_norm": gn, "lr": lr}
+            return {"grad_norm": gn, "lr": lr, **streamed_metrics}
 
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = clip_sum = 0.0
@@ -2501,6 +2558,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             "loss": loss_accum / max(1, n_rows),
             "lr": lr,
             "grad_norm": gn,
+            **streamed_metrics,
         }
         if ppo_kl_tok > 0:
             metrics["ppo_kl_sum"] = ppo_kl_sum
@@ -2509,6 +2567,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
+            for (
+                agg
+            ) in (
+                losses
+            ):  # mean |rollout - trainer| and the rest the signed mean cancels
+                for key, val in agg.items():
+                    if key.startswith("mismatch_"):
+                        metrics[key] = metrics.get(key, 0.0) + val
         metrics.update(sc_acc)
         metrics.update(on_policy_metrics(on_policy_sums))
 
@@ -2661,14 +2727,20 @@ class MegatronNativeEngine(MegatronBaseEngine):
         )
         return {"model": model_ssd, "optimizer": opt_ssd}
 
-    def save_dist_checkpoint(self, local_path: str, global_step: int = 0) -> bool:
+    def save_dist_checkpoint(
+        self, local_path: str, global_step: int = 0, model_only: bool = False
+    ) -> bool:
         """Save a Megatron dist-checkpoint (torch_dist sharded). Unlike the
         per-rank ``torch.save`` path, this is sharded (no DP weight duplication)
-        and can be reloaded under a different TP/PP/DP topology."""
+        and can be reloaded under a different TP/PP/DP topology. ``model_only``
+        leaves the optimizer out: the weights to look at after a run, not a resume."""
         import megatron.core.dist_checkpointing as dc
 
-        force_gloo_dp_zero_gather(self.optimizer)
-        sharded_sd = self._dist_sharded_state_dict(is_loading=False)
+        if model_only:
+            sharded_sd = {"model": self.module.sharded_state_dict()}
+        else:
+            force_gloo_dp_zero_gather(self.optimizer)
+            sharded_sd = self._dist_sharded_state_dict(is_loading=False)
         # common (non-sharded) metadata replicated on every rank
         sharded_sd["global_step"] = int(global_step)
         if self.lr_scheduler is not None:

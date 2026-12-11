@@ -211,6 +211,54 @@ def test_dist_checkpoint_save_writes_verification_manifest(
     assert engine.optimizer.get_parameter_state_dp_zero._atomrl_gloo is True
 
 
+@pytest.mark.parametrize("engine_type", ["native", "megatron"])
+def test_a_model_only_dist_checkpoint_never_builds_the_optimizer_state(
+    monkeypatch,
+    tmp_path,
+    engine_type,
+) -> None:
+    """Full-parameter Adam streamed to disk has no optimizer state a save could gather."""
+    from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+
+    saved = {}
+    fake_megatron = ModuleType("megatron")
+    fake_megatron.__path__ = []
+    fake_core = ModuleType("megatron.core")
+    fake_core.__path__ = []
+    fake_dc = ModuleType("megatron.core.dist_checkpointing")
+    fake_dc.save = lambda state, path: saved.update(state)
+    fake_core.dist_checkpointing = fake_dc
+    fake_megatron.core = fake_core
+    monkeypatch.setitem(sys.modules, "megatron", fake_megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_core)
+    monkeypatch.setitem(sys.modules, "megatron.core.dist_checkpointing", fake_dc)
+    monkeypatch.delenv("ATOMRL_VERIFY_CHECKPOINT_ROUNDTRIP", raising=False)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    cls = (
+        MegatronNativeEngine
+        if engine_type == "native"
+        else megatron_engine.MegatronEngine
+    )
+    engine = cls.__new__(cls)
+    engine.module = SimpleNamespace(
+        sharded_state_dict=lambda: {"weight": torch.tensor([1.0])}
+    )
+    engine.optimizer = SimpleNamespace(
+        sharded_state_dict=lambda *a, **k: pytest.fail(
+            "built the optimizer's sharded state"
+        ),
+    )
+    engine._dist_sharded_state_dict = lambda is_loading: pytest.fail(
+        "built the optimizer's sharded state"
+    )
+    engine.lr_scheduler = None
+
+    assert engine.save_dist_checkpoint(str(tmp_path), global_step=4, model_only=True)
+    assert set(saved) == {"model", "global_step"}
+    assert saved["global_step"] == 4
+
+
 def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:
     engine = object.__new__(megatron_engine.MegatronEngine)
     engine._dims = SimpleNamespace(num_experts=256)
@@ -249,6 +297,32 @@ def test_row_policy_loss_aligns_pre_shifted_response_mask_after_left_padding() -
     assert token_log_probs.grad[0, 0].item() == 0.0
     assert token_log_probs.grad[0, 1].item() != 0.0
     assert token_log_probs.grad[0, 2].item() != 0.0
+
+
+def test_row_policy_loss_reports_the_train_rollout_gap_a_signed_mean_cancels() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    tensors = {
+        "old_log_probs": torch.zeros(1, 5),
+        "response_mask": torch.tensor([[0, 0, 0, 1, 1]]),
+        "advantages": torch.ones(1),
+        "rollout_log_probs": torch.tensor([[0.0, 0.0, 0.0, 0.2, -0.2]]),
+    }
+
+    _, stats = engine._row_policy_loss(
+        tensors,
+        r=0,
+        start=2,
+        token_lp=torch.zeros(1, 3),
+        algo_name="grpo",
+        cfg_fn=lambda name, default: default,
+        bnt=None,
+        dp=1,
+        loss_agg_mode="token-mean",
+        global_batch_size=1,
+    )
+
+    assert abs(stats["rc_kl_sum"]) < 1e-6
+    assert abs(stats["mismatch_abs_sum"] - 0.4) < 1e-6 and stats["mismatch_tok"] == 2
 
 
 def _dapo_row_loss(tensors, token_lp, from_update):

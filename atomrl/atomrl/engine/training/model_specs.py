@@ -102,6 +102,8 @@ DSV41 = MODEL_REGISTRY.register(
             # The EP microbatch lockstep lives on the pipeline path.
             requires_pipeline_forward=True,
             packed_stream_is_single_sequence=True,
+            # A layer's MoE runs three times in an update with part recompute.
+            replays_routes_in_forward=True,
             pads_packed_sequences=True,
         ),
         language_config=dsv41.language_config,
@@ -109,6 +111,8 @@ DSV41 = MODEL_REGISTRY.register(
         build_model=dsv41.build_dsv41_model,
         output_head=dsv41.output_head,
         export_weights=dsv41.export_dsv41,
+        export_local_weights=dsv41.export_local_dsv41,
+        export_peer_weight_rounds=dsv41.export_peer_rounds_dsv41,
     )
 )
 

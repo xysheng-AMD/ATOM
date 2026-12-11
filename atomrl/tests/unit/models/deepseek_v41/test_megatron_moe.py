@@ -104,6 +104,61 @@ def test_a_forward_keeps_nothing_of_its_graph_once_backward_is_done():
     assert gone() is None
 
 
+def test_routes_drive_the_routers_replay_for_that_call_only():
+    """Megatron's router flattens its [s, b, d] input s-major; the routes come [b, s, k]."""
+    from megatron.core.transformer.moe.router_replay import (
+        RouterReplay,
+        RouterReplayAction,
+    )
+
+    seen = []
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = types.SimpleNamespace(router_replay=RouterReplay())
+            self.token_dispatcher = types.SimpleNamespace()
+
+        def forward(self, hidden):
+            replay = self.router.router_replay
+            target = replay.target_topk_idx
+            seen.append(
+                (
+                    replay.router_replay_action,
+                    None if target is None else target.clone(),
+                )
+            )
+            return hidden, None
+
+    moe = MegatronMoE.__new__(MegatronMoE)
+    nn.Module.__init__(moe)
+    moe.layer = Layer()
+    routes = torch.arange(2 * 3 * 2, dtype=torch.int16).view(2, 3, 2)
+    try:
+        moe(torch.randn(2, 3, 4), routes)
+        ((action, target),) = seen
+        assert (
+            action is RouterReplayAction.REPLAY_FORWARD and target.dtype == torch.int64
+        )
+        assert target.tolist() == [[0, 1], [6, 7], [2, 3], [8, 9], [4, 5], [10, 11]]
+        replay = moe.layer.router.router_replay
+        assert replay.router_replay_action is None and replay.target_topk_idx is None
+        assert replay.replay_backward_list == []
+        moe(torch.randn(2, 3, 4))
+        assert seen[1][0] is None
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+def test_routes_need_a_router_built_for_replay():
+    moe = MegatronMoE.__new__(MegatronMoE)
+    nn.Module.__init__(moe)
+    moe.layer = _StashingLayer(4)
+    moe.layer.router.router_replay = None
+    with pytest.raises(RuntimeError, match="moe_enable_routing_replay"):
+        moe(torch.randn(1, 2, 4), torch.zeros(1, 2, 6, dtype=torch.long))
+
+
 def test_te_extra_state_has_no_source_and_another_ranks_expert_is_an_error():
     assert (
         reference_names("experts.linear_fc1._extra_state", ep_rank=0, n_local=2) == []

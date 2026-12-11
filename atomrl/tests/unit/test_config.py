@@ -380,3 +380,19 @@ def test_dsv4_longrun_uses_miles_adam_and_grpo_semantics() -> None:
     assert cfg.controller.ray.rollout.process_on_nodes == [8]
     assert cfg.controller.ray.rollout.topology_tags["node_ips"] == ROLLOUT_NODE_IPS
     assert cfg.num_training_steps == 200
+
+
+@pytest.mark.parametrize("backend", ["vllm", "atom"])
+def test_r3_takes_routes_from_a_vllm_or_an_atom_rollout(backend):
+    from atomrl.moe.r3_scope import assert_supported_r3
+
+    assert_supported_r3(replay_mode="hard_assignment", generation_backend=backend)
+
+
+def test_r3_refuses_a_rollout_that_returns_no_routes_and_distribution_replay():
+    from atomrl.moe.r3_scope import assert_supported_r3
+
+    with pytest.raises(RuntimeError, match="generation_backend in"):
+        assert_supported_r3(replay_mode="hard_assignment", generation_backend="sglang")
+    with pytest.raises(RuntimeError, match="hard_assignment"):
+        assert_supported_r3(replay_mode="distribution", generation_backend="atom")
