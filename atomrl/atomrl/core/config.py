@@ -1060,6 +1060,24 @@ class TrainInferDumpConfig:
 
 
 @dataclass
+class SpikeDumpConfig:
+    """Write a Ray-controller step's batch when the step spikes, to look at a step that no other run
+    with the same seed repeats: ``grad_norm`` past its threshold (the norm before clipping), or
+    ``k3`` past its (the larger of ``mismatch/k3_kl`` and ``rollout_corr/k3_kl``); 0 leaves that
+    metric out. In go the ``rows`` rows with the largest token gap between the trainer's pi_old and
+    the rollout's log-probs, each with its prompt and response tokens, prompt index (one-round
+    steps), ground truth, reward, advantage and its ``tokens`` largest gaps; ``max_dumps`` steps a
+    run at most. Empty ``dir``: off."""
+
+    dir: str = ""
+    grad_norm: float = 0.0
+    k3: float = 0.0
+    rows: int = 32
+    tokens: int = 32
+    max_dumps: int = 10
+
+
+@dataclass
 class CriticConfig:
     """Configuration for the critic (value) network used by PPO/GAE."""
 
@@ -1399,6 +1417,7 @@ class AtomRLConfig:
     eval: EvalConfig = field(default_factory=EvalConfig)
     insight: InsightConfig = field(default_factory=InsightConfig)
     train_infer_dump: TrainInferDumpConfig = field(default_factory=TrainInferDumpConfig)
+    dump_on_spike: SpikeDumpConfig = field(default_factory=SpikeDumpConfig)
     num_training_steps: int = 1000
     seed: int = 42
     val_dataset: str = ""

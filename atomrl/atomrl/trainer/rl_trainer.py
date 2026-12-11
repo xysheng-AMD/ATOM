@@ -1536,6 +1536,113 @@ class RLTrainer:
         )
         logger.info("train_infer_dump: step %d written to %s", step + 1, path)
 
+    def _spike_dump_on(self) -> bool:
+        """Whether ``dump_on_spike`` watches this step: a directory, a threshold, dumps left."""
+        cfg = getattr(self.config, "dump_on_spike", None)
+        return bool(
+            cfg is not None
+            and cfg.dir
+            and (cfg.grad_norm > 0 or cfg.k3 > 0)
+            and getattr(self, "_spike_dumps", 0) < int(cfg.max_dumps)
+        )
+
+    @staticmethod
+    def _spike_reasons(cfg, metrics: dict[str, float]) -> dict[str, float]:
+        """The step's metrics past their ``dump_on_spike`` thresholds."""
+        watched = []
+        if cfg.grad_norm > 0:
+            watched.append(("grad_norm", cfg.grad_norm))
+        if cfg.k3 > 0:
+            watched += [("mismatch/k3_kl", cfg.k3), ("rollout_corr/k3_kl", cfg.k3)]
+        return {
+            key: float(metrics[key])
+            for key, limit in watched
+            if metrics.get(key) is not None and float(metrics[key]) > limit
+        }
+
+    def _write_spike_dump(
+        self, step: int, metrics: dict[str, float], batch: dict[str, Any]
+    ) -> str | None:
+        """Write `batch` (the step's tensors in rollout order, taken before the update) to
+        ``dump_on_spike.dir`` when a watched metric is past its threshold; returns the path. Reads
+        `batch` and `metrics` and changes neither."""
+        cfg = self.config.dump_on_spike
+        reasons = self._spike_reasons(cfg, metrics)
+        if not reasons:
+            return None
+        seqs = batch["sequences"].cpu()
+        attention = batch["attention_mask"].bool().cpu()
+        mask = batch["response_mask"].bool().cpu()
+        old, rollout = batch.get("old_log_probs"), batch.get("rollout_log_probs")
+        gap = None
+        if old is not None and rollout is not None:
+            width = min(mask.shape[-1], old.shape[-1], rollout.shape[-1])
+            mask = mask[:, :width]
+            old = old[:, :width].float().cpu()
+            rollout = rollout[:, :width].float().cpu()
+            gap = (old - rollout).masked_fill(~mask, 0.0)
+            trained = batch.get("old_log_probs_rows")
+            if trained is not None:
+                gap[~trained.bool().cpu()] = 0.0
+        order = (
+            gap.abs().amax(dim=-1).argsort(descending=True)
+            if gap is not None
+            else torch.arange(seqs.shape[0])
+        )[: int(cfg.rows)]
+        advantages = batch.get("advantages")
+        positions = batch.get("prompt_positions")
+        n_data = len(self._dataset) if getattr(self, "_dataset", None) else 0
+        perm = getattr(self, "_prompt_perm", None)
+        rows = []
+        for i in order.tolist():
+            idx = mask[i].nonzero(as_tuple=True)[0]
+            prompt = seqs[i][attention[i]][: int(batch["prompt_lengths"][i])]
+            row: dict[str, Any] = {
+                "row": i,
+                "prompt_tokens": prompt.clone(),
+                "response_tokens": seqs[i, idx + 1].clone(),
+                "ground_truth": batch["ground_truths"][i],
+                "reward": float(batch["rewards"][i]),
+            }
+            if positions is not None and n_data:
+                pos = positions[i] % n_data
+                row["prompt_index"] = int(perm[pos] if perm is not None else pos)
+            if advantages is not None:
+                adv = advantages[i].float().cpu()
+                row["advantage"] = float(adv[idx[0]] if adv.dim() and len(idx) else adv)
+            if gap is not None and len(idx):
+                k = min(int(cfg.tokens), len(idx))
+                top = gap[i, idx].abs().topk(k).indices
+                at = idx[top]
+                row.update(
+                    gap_positions=top.clone(),
+                    gap_tokens=seqs[i, at + 1].clone(),
+                    gap_old_log_probs=old[i, at].clone(),
+                    gap_rollout_log_probs=rollout[i, at].clone(),
+                )
+            rows.append(row)
+        os.makedirs(str(cfg.dir), exist_ok=True)
+        path = os.path.join(str(cfg.dir), f"spike_step{step + 1:05d}.pt")
+        torch.save(
+            {
+                "step": step + 1,
+                "reasons": reasons,
+                "thresholds": {"grad_norm": cfg.grad_norm, "k3": cfg.k3},
+                "metrics": dict(metrics),
+                "batch_rows": int(seqs.shape[0]),
+                "rows": rows,
+            },
+            path,
+        )
+        self._spike_dumps = getattr(self, "_spike_dumps", 0) + 1
+        logger.warning(
+            "dump_on_spike: step %d (%s) written to %s",
+            step + 1,
+            ", ".join(f"{k}={v:.4g}" for k, v in reasons.items()),
+            path,
+        )
+        return path
+
     @staticmethod
     def _val_clip_metrics(
         acc: torch.Tensor, lengths: torch.Tensor, max_tokens: int, eval_n: int
@@ -6225,6 +6332,8 @@ class RLTrainer:
             )
             rollout_lp = None
             greedy_runs = None
+            spike_on = self._spike_dump_on()
+            spike_cursor = self._prompt_cursor if spike_on else None
             if self._rollout_pipeline is not None:
                 rollout, gen_time, async_metrics = self._rollout_pipeline.take(
                     step,
@@ -6546,6 +6655,34 @@ class RLTrainer:
                 batch_id=step,
                 policy_version=step,
             )
+            spike_batch = None
+            if spike_on:
+                # In rollout order: the update reorders the batch's rows.
+                one_round = (
+                    use_ray_rollout
+                    and self._rollout_pipeline is None
+                    and getattr(self, "_last_rollout_prompts", None) is not None
+                )
+                spike_batch = {
+                    "sequences": sequences,
+                    "attention_mask": seq_mask,
+                    "prompt_lengths": prompt_lengths,
+                    "response_mask": response_mask,
+                    "advantages": batch.tensors.get("advantages"),
+                    "old_log_probs": old_log_probs,
+                    "old_log_probs_rows": pi_old_rows,
+                    "rollout_log_probs": rollout_lp,
+                    "rewards": rewards,
+                    "ground_truths": ground_truths_expanded,
+                    "prompt_positions": (
+                        [
+                            spike_cursor + i // num_generations
+                            for i in range(sequences.shape[0])
+                        ]
+                        if one_round
+                        else None
+                    ),
+                }
             metrics = self._update_actor_with_ray(batch)
             train_time = time.time() - train_t0
             self.observer.emit(
@@ -6645,6 +6782,10 @@ class RLTrainer:
                             int(_denom),
                             float(entropy_full.max().item()),
                         )
+
+            if spike_batch is not None:
+                self._write_spike_dump(step, metrics, spike_batch)
+                spike_batch = None
 
             # ---- weight sync to rollout engine ----
             pipeline = self._rollout_pipeline
