@@ -454,13 +454,64 @@ def adapter_name(name: str) -> str:
     return name.replace(".lora.lora_", ".lora_")
 
 
-def adapters(stage: nn.Module) -> list[tuple[str, Tensor]]:
-    """(checkpoint name, tensor) of every adapter parameter; of the routed experts', this rank's."""
+def routed_expert_buffer(
+    stage: nn.Module,
+) -> tuple[Tensor | None, list[RoutedExpertLoRA]]:
+    """This rank's routed experts' own LoRA factors -- every adapted layer's gate_up ``B`` and down
+    ``A`` of each local expert -- flattened into one buffer, in an order that is the same on every
+    EP rank, and the layers' adapters in that order; (None, []) without routed-expert LoRA.
+    """
+    mods = [m for m in stage.modules() if isinstance(m, RoutedExpertLoRA)]
+    if not mods:
+        return None, mods
+    parts = [p.detach().reshape(-1) for m in mods for p in (m.fc1_lora_b, m.fc2_lora_a)]
+    return torch.cat(parts), mods
+
+
+def routed_shared_factors(mods: list[RoutedExpertLoRA]) -> list[tuple[str, Tensor]]:
+    """(checkpoint name, tensor) of each adapted layer's two factors shared by all its experts."""
+    return [pair for m in mods for pair in m.factors()[:2]]
+
+
+def routed_expert_factors(
+    mods: list[RoutedExpertLoRA], buffers
+) -> list[tuple[str, Tensor]]:
+    """(checkpoint name, tensor) of the routed experts' own factors in `buffers` -- (EP rank,
+    `routed_expert_buffer` of that rank) pairs -- named as `RoutedExpertLoRA.factors` names them:
+    rank j's local expert k is the model's expert j * n_local + k. Views into the buffers.
+    """
+    out = []
+    for rank, buf in buffers:
+        pos = 0
+        for m in mods:
+            views = []
+            for p in (m.fc1_lora_b, m.fc2_lora_a):
+                views.append(buf[pos : pos + p.numel()].view(p.shape))
+                pos += p.numel()
+            n_local = m.fc1_lora_b.shape[0]
+            for k in range(n_local):
+                e = rank * n_local + k
+                out += [
+                    (f"{m.prefix}.{e}.lora_gate_up_B.weight", views[0][k]),
+                    (f"{m.prefix}.{e}.lora_down_A.weight", views[1][k]),
+                ]
+        if pos != buf.numel():
+            raise ValueError(
+                f"EP rank {rank}'s buffer holds {buf.numel()} values, the layout {pos}"
+            )
+    return out
+
+
+def adapters(stage: nn.Module, routed: bool = True) -> list[tuple[str, Tensor]]:
+    """(checkpoint name, tensor) of every adapter parameter; of the routed experts', this rank's
+    (``routed=False`` leaves the routed experts' adapters out)."""
     dense = [
         (adapter_name(n), p.detach())
         for n, p in stage.named_parameters()
         if ".lora" in n and ".experts.lora." not in n
     ]
+    if not routed:
+        return dense
     return dense + [
         pair
         for m in stage.modules()

@@ -462,28 +462,82 @@ def test_a_lora_model_checkpoints_its_adapters_alone(monkeypatch):
         restored.load_state_dict({**state, "stage.head.weight": torch.zeros(1)})
 
 
-def test_routed_expert_adapters_neither_sync_nor_checkpoint_yet(monkeypatch):
-    from types import SimpleNamespace
+def _routed_lora_module(ep_rank, seed):
+    """A stage whose one layer (5) has routed-expert LoRA on three local experts of EP rank
+    `ep_rank`, its experts' factors drawn from `seed`."""
+    from tests.unit.models.deepseek_v41.test_lora import ROUTED, _stage
 
-    from atomrl.models.deepseek_v41.lora import ROUTED_EXPERTS, TARGETS, LoRASpec
-    from megatron.core import parallel_state as mpu
-
-    stage = torch.nn.Module()
-    stage.lora_spec = LoRASpec(
-        rank=4, alpha=4, targets=(*TARGETS, ROUTED_EXPERTS), merge=False
-    )
+    stage = _stage(ep_rank=ep_rank)
+    stage.lora_spec = ROUTED
     stage.pre_process = stage.post_process = True
+    g = torch.Generator().manual_seed(seed)
+    ad = stage.ffn.layer.experts.lora
+    with torch.no_grad():
+        for p in (ad.fc1_lora_a, ad.fc2_lora_b, ad.fc1_lora_b, ad.fc2_lora_a):
+            p.copy_(torch.randn(p.shape, generator=g, dtype=p.dtype))
     module = torch.nn.Module()
     module.stage = stage
-    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+    return module, ad
 
-    with pytest.raises(NotImplementedError, match="weight sync of LoRA on ffn.experts"):
-        list(dsv41.export_dsv41(SimpleNamespace(module=module)))
-    model = dsv41.megatron_model_class()(SimpleNamespace(), stage)
+
+def test_a_sync_sends_every_routed_experts_adapters_but_a_checkpoint_does_not_yet(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from megatron.core import parallel_state as mpu
+
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+    module, ad = _routed_lora_module(ep_rank=1, seed=0)
+
+    sent = dict(dsv41.export_dsv41(SimpleNamespace(module=module)))
+
+    p = "layers.5.ffn.experts"
+    assert list(sent) == [
+        f"{p}.lora_gate_up_A.weight",
+        f"{p}.lora_down_B.weight",
+        *(
+            f"{p}.{e}.lora_{w}.weight"
+            for e in (3, 4, 5)
+            for w in ("gate_up_B", "down_A")
+        ),
+    ]
+    assert all(torch.equal(sent[name], t) for name, t in ad.factors())
+    model = dsv41.megatron_model_class()(SimpleNamespace(), module.stage)
     with pytest.raises(NotImplementedError, match="checkpoint of LoRA on ffn.experts"):
         model.sharded_state_dict()
     with pytest.raises(NotImplementedError, match="checkpoint of LoRA on ffn.experts"):
         model.load_state_dict({})
+
+
+def test_the_ep_ranks_routed_expert_adapters_go_round_in_one_buffer(monkeypatch):
+    """Each EP rank packs its experts' own factors into one buffer; one all-gather over the EP
+    group gives every rank every expert's, bit for bit, under the model's expert numbers.
+    """
+    from atomrl.models.deepseek_v41 import lora
+    from megatron.core import parallel_state as mpu
+
+    ranks = [_routed_lora_module(ep_rank=r, seed=10 + r) for r in range(2)]
+    buffers = [lora.routed_expert_buffer(m)[0] for m, _ in ranks]
+    calls = []
+
+    def all_gather_into_tensor(out, buf, group=None):
+        calls.append(buf.numel())
+        out.copy_(torch.cat(buffers))
+
+    monkeypatch.setattr(dsv41.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dsv41.dist, "all_gather_into_tensor", all_gather_into_tensor)
+    monkeypatch.setattr(mpu, "get_expert_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mpu, "get_expert_model_parallel_group", lambda: None)
+    module, _ = ranks[1]
+    buffer, mods = lora.routed_expert_buffer(module)
+
+    got = dict(dsv41._routed_expert_factors(buffer, mods))
+
+    want = {n: t for _, ad in ranks for n, t in ad.factors()[2:]}
+    assert calls == [buffer.numel()] and list(got) == list(want)
+    assert all(torch.equal(got[n], want[n]) for n in want)
+    assert {tuple(t.shape) for t in got.values()} == {(16, 4), (4, 8)}
 
 
 def test_the_spec_is_registered_from_the_bridge():

@@ -239,8 +239,8 @@ def megatron_model_class() -> type:
 
 
 def _no_routed_adapters(stage, what: str) -> None:
-    """Routed-expert adapters train, but nothing takes them yet: ATOM applies no adapter to its
-    FP4 MoE, and each EP rank holds its own experts' adapters under the same local names.
+    """Routed-expert adapters train and go out in a weight sync, but a checkpoint does not take
+    them yet: each EP rank holds only its own experts' adapters.
     """
     from atomrl.models.deepseek_v41.lora import ROUTED_EXPERTS
 
@@ -497,9 +497,13 @@ def _trained(module, *, experts: bool = True) -> list[tuple[str, torch.Tensor]]:
 
     stage = getattr(module, "stage", module)
     spec = getattr(stage, "lora_spec", None)
-    _no_routed_adapters(stage, "a weight sync")
     if spec is not None and not spec.merge:
-        return lora.adapters(module)
+        buffer, mods = lora.routed_expert_buffer(module)
+        return (
+            lora.adapters(module, routed=False)
+            + lora.routed_shared_factors(mods)
+            + _routed_expert_factors(buffer, mods)
+        )
     if spec is not None:
         return [
             pair
@@ -517,6 +521,28 @@ def _trained(module, *, experts: bool = True) -> list[tuple[str, torch.Tensor]]:
             first_expert=next((v for k, v in first.items() if name.startswith(k)), 0),
         )
     ]
+
+
+def _routed_expert_factors(buffer, mods) -> list[tuple[str, torch.Tensor]]:
+    """Every routed expert's own LoRA factors under the model's expert numbers, on every rank. Each
+    EP rank holds its own experts', so the ranks' buffers (one apiece, `lora.routed_expert_buffer`)
+    go round the EP group in one all-gather, and a rollout engine that keeps its own experts' takes
+    them from any rank."""
+    from atomrl.models.deepseek_v41 import lora
+
+    if buffer is None:
+        return []
+    from megatron.core import parallel_state as mpu
+
+    ep = mpu.get_expert_model_parallel_world_size() if dist.is_initialized() else 1
+    if ep == 1:
+        rank = mods[0].offset // mods[0].fc1_lora_b.shape[0]
+        return lora.routed_expert_factors(mods, [(rank, buffer)])
+    gathered = buffer.new_empty(ep * buffer.numel())
+    dist.all_gather_into_tensor(
+        gathered, buffer, group=mpu.get_expert_model_parallel_group()
+    )
+    return lora.routed_expert_factors(mods, list(enumerate(gathered.chunk(ep))))
 
 
 def _syncs_experts(engine) -> bool:

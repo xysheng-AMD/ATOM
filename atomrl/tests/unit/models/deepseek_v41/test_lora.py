@@ -657,3 +657,12 @@ def test_routed_expert_deltas_train_through_a_grouped_linear_that_returns_a_view
         torch.autograd.grad(got.sum(), (x, ad.fc1_lora_b, ad.fc2_lora_b)), grads
     ):
         torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
+
+
+def test_a_buffer_that_does_not_fit_the_layout_is_refused() -> None:
+    stage = _stage()
+    buffer, mods = lora.routed_expert_buffer(stage)
+    assert buffer.numel() == 3 * (16 * 4 + 4 * 8)
+    with pytest.raises(ValueError, match="layout"):
+        lora.routed_expert_factors(mods, [(0, torch.cat([buffer, buffer[:1]]))])
+    assert lora.routed_expert_buffer(torch.nn.Linear(2, 2)) == (None, [])
