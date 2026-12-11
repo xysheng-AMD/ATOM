@@ -97,6 +97,13 @@ class CheckpointCallback(Callback):
         self._save_ray_actor_shards(trainer, global_step)
 
     @staticmethod
+    def _rollout_state(trainer: RLTrainer) -> dict[str, Any]:
+        """``{"rollout": ...}`` with what a resumed run needs to draw the prompts this one would
+        draw next (``RLTrainer._rollout_resume_state``), for a trainer that keeps it."""
+        state = getattr(trainer, "_rollout_resume_state", None)
+        return {"rollout": state()} if callable(state) else {}
+
+    @staticmethod
     def _ray_controller(trainer: RLTrainer) -> bool:
         return (
             bool(getattr(trainer, "_use_ray_controller", False))
@@ -127,6 +134,7 @@ class CheckpointCallback(Callback):
             "step": global_step,
             "metrics": metrics,
             "algo": trainer.config.algorithm.name,
+            **self._rollout_state(trainer),
         }
 
         model = getattr(trainer, "_actor_model", None) or getattr(
@@ -240,6 +248,7 @@ class CheckpointCallback(Callback):
             "algo": trainer.config.algorithm.name,
             "format": "verl_ray_sharded",
             "model_only": not self.save_optimizer,
+            **self._rollout_state(trainer),
         }
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
         (ckpt_root / "latest_checkpointed_iteration.txt").write_text(

@@ -325,6 +325,7 @@ def test_compute_rewards_full_can_score_quietly(caplog) -> None:
 
 
 def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
+    """From the cursor the checkpoint kept: here 3 dynamic-sampling rounds past one a step."""
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(train_global_batch_size=2048, gen_batch_size=384),
@@ -341,13 +342,14 @@ def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
     trainer._atom_engine = None
     trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
     trainer._resume_step = 60
+    trainer._resumed_prompt_cursor = 63 * 384
     trainer._prompt_cursor = 0
     trainer._rollout_pipeline = None
     trainer.callbacks = []
 
     trainer._train_with_ray_controller()  # resumes at the last step: no step runs
 
-    assert trainer._prompt_cursor == 60 * 384
+    assert trainer._prompt_cursor == 63 * 384
 
 
 def test_merge_left_padded_widens_narrow_blocks_in_front() -> None:

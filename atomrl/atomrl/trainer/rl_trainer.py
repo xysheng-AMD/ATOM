@@ -2649,6 +2649,7 @@ class RLTrainer:
         # Checkpoints store verl-style 1-based global steps. The internal
         # training loop is 0-based, so global_step_N resumes at internal step N.
         self._resume_step = int(payload.get("step", 0))
+        self._keep_resumed_cursor(payload, latest)
 
         # Unwrap nested structure: CheckpointManager.save wraps state in
         # {"step": N, "state_dict": {actual_data}}, so model_state_dict and
@@ -2805,12 +2806,21 @@ class RLTrainer:
             )
             return
         step, actor_dir = latest
+        from atomrl.utils.checkpoint import CheckpointManager
+
+        meta = Path(actor_dir).parent / f"checkpoint_{step}.pt"
+        payload = CheckpointManager.load(meta) if meta.is_file() else {}
         logger.info("Resuming Ray actor checkpoint from %s (step=%d).", actor_dir, step)
         loaded = self._actor_wg.execute_all_sync("load_checkpoint", actor_dir)
         # Checkpoint directories use verl-style 1-based global steps. The
         # internal loop is 0-based, so global_step_N resumes at internal step N
         # and the next emitted callback line is step=N+1.
         self._resume_step = int(max([step] + [int(x) for x in loaded]))
+        if self._resume_step != step:
+            raise RuntimeError(
+                f"the actors resumed at step {self._resume_step}, but {meta} is step {step}'s"
+            )
+        self._keep_resumed_cursor(payload, meta)
         logger.info(
             "Ray resume complete. Next training log will be global_step=%d.",
             self._resume_step + 1,
@@ -4856,7 +4866,7 @@ class RLTrainer:
                 start_step - 1,
             )
 
-        self._prompt_cursor = self._resume_prompt_cursor(start_step, num_generations)
+        self._prompt_cursor = self._prompt_cursor_at(start_step)
 
         # On resume, push the restored actor weights to the rollout engine BEFORE
         # the first rollout. Otherwise the engine would start from the base model
@@ -6255,7 +6265,7 @@ class RLTrainer:
         num_generations = _algo_num_generations(self.config)
         total_steps = int(self.config.num_training_steps)
         start_step = self._resume_step
-        self._prompt_cursor = self._resume_prompt_cursor(start_step, num_generations)
+        self._prompt_cursor = self._prompt_cursor_at(start_step)
         use_ray_rollout = bool(
             (
                 getattr(self, "_ray_use_vllm", False)
@@ -6935,18 +6945,52 @@ class RLTrainer:
         with pipeline.submissions_paused() if pipeline is not None else nullcontext():
             return self.run_validation()
 
-    def _resume_prompt_cursor(self, start_step: int, num_generations: int) -> int:
-        """Roughly where a run resumed at ``start_step`` left the prompt cursor.
+    def _rollout_resume_state(self) -> dict[str, int]:
+        """What a checkpoint keeps for a resumed run to draw the prompts this run would draw
+        next: the prompt cursor, past every prompt a rollout has taken. A dynamic-sampling step
+        takes as many rounds as it needs, and a streaming rollout runs ahead of training (the
+        groups it holds are dropped on resume, not drawn again)."""
+        cursor = getattr(getattr(self, "_rollout_pipeline", None), "next_index", None)
+        if cursor is None:
+            cursor = getattr(self, "_prompt_cursor", 0)
+        return {"prompt_cursor": int(cursor)}
 
-        One generation round of ``gen_batch_size`` prompts per step; exact
-        alignment isn't required, only not replaying the prompts already seen.
-        """
+    def _keep_resumed_cursor(self, payload: dict, path) -> None:
+        """Keep the prompt cursor the checkpoint at `path` kept (`_rollout_resume_state`), or
+        None for one that kept none."""
+        cursor = (payload.get("state_dict", payload).get("rollout") or {}).get(
+            "prompt_cursor"
+        )
+        self._resumed_prompt_cursor = None if cursor is None else int(cursor)
+        self._resumed_from = str(path)
+
+    def _prompt_cursor_at(self, start_step: int) -> int:
+        """The prompt cursor a run starting at ``start_step`` begins from: the checkpoint's when
+        it resumes. A checkpoint that kept none, as none did before, gets one generation round
+        of prompts a step, with a warning: a step that took more rounds (dynamic sampling) or a
+        rollout that ran ahead drew more, so some prompts come again or are skipped."""
+        if start_step == 0:
+            return 0
+        cursor = getattr(self, "_resumed_prompt_cursor", None)
+        if cursor is not None:
+            return cursor
         pol = self.config.policy
+        num_generations = _algo_num_generations(self.config)
         train_prompts = max(1, pol.train_global_batch_size // max(1, num_generations))
         gen_prompts = (
             int(pol.gen_batch_size) if pol.gen_batch_size > 0 else train_prompts
         )
-        return start_step * gen_prompts
+        cursor = start_step * gen_prompts
+        logger.warning(
+            "%s holds no rollout prompt cursor: resuming at step %d from prompt %d, %d a step; "
+            "where a step took more generation rounds or the rollout ran ahead, prompts are "
+            "drawn again or skipped",
+            getattr(self, "_resumed_from", "the checkpoint"),
+            start_step,
+            cursor,
+            gen_prompts,
+        )
+        return cursor
 
     def _resolve_rollout_pipeline(self, use_ray_rollout: bool) -> str:
         """``sync``, ``one_step`` or ``fully_async``; reject layouts that cannot overlap."""
