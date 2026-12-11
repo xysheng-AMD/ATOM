@@ -1149,6 +1149,11 @@ class WeightSyncConfig:
     # been handed back is reclaimed at ~20 GB/s before it can be handed out again, and a KV wake
     # into the parameters' memory waited on it (3-32 s for DeepSeek-V4.1's 72 GiB a card).
     wake_kv_before_offload: bool = False
+    # Before the KV wake that follows parking the parameters, wait up to this many seconds for
+    # every card's free memory to stop rising. The driver goes on reclaiming what the actors have
+    # just handed back, and a colocated ATOM that allocates meanwhile is held in the driver: a
+    # graph recapture of DeepSeek-V4.1 on two nodes stalled past ATOM's 300 s there. 0: no wait.
+    settle_before_kv_wake_s: float = 0.0
     # Colocated vLLM, DeepSeek-V4: send each rollout TP rank only its slice of
     # every routed expert instead of the whole tensor for vLLM to cut.
     expert_tp_slice: bool = False

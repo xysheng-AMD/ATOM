@@ -274,6 +274,44 @@ def test_an_ipc_tensor_sync_can_wake_the_kv_cache_before_parking_the_parameters(
     )
 
 
+@pytest.mark.parametrize("settle_s", [0.0, 30.0])
+def test_an_ipc_tensor_sync_can_let_the_cards_settle_before_the_kv_wake(settle_s):
+    """A colocated ATOM that allocates while the driver is still reclaiming what the actors
+    just parked was held in the driver: a two-node graph recapture stalled past 300 s.
+    """
+    events = []
+    done = [
+        {"device": f"gpu{r}", "handles": [], "bytes": 0, "done": True} for r in range(2)
+    ]
+    monkeypatch = pytest.MonkeyPatch()
+    trainer, mgr = _ipc_tensor_trainer(monkeypatch, events, [done])
+    trainer.config.weight_sync.settle_before_kv_wake_s = settle_s
+    trainer.config.policy = SimpleNamespace(
+        training=SimpleNamespace(
+            megatron_cfg=SimpleNamespace(offload_params_during_rollout=True)
+        ),
+    )
+    actors = trainer._actor_wg.execute_all_sync
+
+    def call(name, **kw):
+        if name != "settle_device_memory":
+            return actors(name, **kw)
+        events.append(f"settle {kw['max_wait_s']:g}")
+        return [
+            {"waited_s": 2.0, "free_before_gib": 100.0, "free_after_gib": 117.0}
+        ] * 2
+
+    trainer._actor_wg = SimpleNamespace(execute_all_sync=call)
+    try:
+        trainer._sync_weights_ipc_tensors(mgr)
+    finally:
+        monkeypatch.undo()
+
+    settled = [f"settle {settle_s:g}"] if settle_s else []
+    tail = ["offload_params", "free_cached_memory", *settled, "wake kv_cache"]
+    assert events[-len(tail) :] == tail
+
+
 def test_an_ipc_tensor_sync_brings_parked_parameters_back_before_handing_them_out():
     """After a validation rollout (`val_before_train`) the next rollout's sync came while the
     actors' parameters were still parked in host memory, and their views had no storage.

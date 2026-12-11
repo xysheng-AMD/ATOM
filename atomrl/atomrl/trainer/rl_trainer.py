@@ -1855,8 +1855,29 @@ class RLTrainer:
         self._offload_actor_params()
         self._log_actor_free_memory("after parking the parameters")
         if sleeping:
+            self._settle_actor_device_memory()
             rollout_engine.wake(tags=["kv_cache"])
             self._log_actor_free_memory("after the KV wake")
+
+    def _settle_actor_device_memory(self) -> None:
+        """Wait, up to ``weight_sync.settle_before_kv_wake_s``, until the actors' cards stop
+        reclaiming what the actors handed back."""
+        limit = float(
+            getattr(self.config.weight_sync, "settle_before_kv_wake_s", 0.0) or 0.0
+        )
+        if limit <= 0 or self._actor_wg is None:
+            return
+        stats = self._actor_wg.execute_all_sync(
+            "settle_device_memory", max_wait_s=limit
+        )
+        logger.info(
+            "Settled device memory before the KV wake: waited up to %.1f s, free memory "
+            "+%.1f GiB on average to at least %.1f GiB, over %d ranks",
+            max(s["waited_s"] for s in stats),
+            sum(s["free_after_gib"] - s["free_before_gib"] for s in stats) / len(stats),
+            min(s["free_after_gib"] for s in stats),
+            len(stats),
+        )
 
     def _log_actor_free_memory(self, when: str) -> None:
         """Under ATOMRL_MEM_DIAG, the free device memory the actors' cards report."""

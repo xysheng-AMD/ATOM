@@ -938,6 +938,31 @@ class AtomActorWorker(BaseWorker):
         free, total = torch.cuda.mem_get_info()
         return {"free_gib": free / (1 << 30), "total_gib": total / (1 << 30)}
 
+    def settle_device_memory(
+        self, max_wait_s: float, interval_s: float = 1.0, tolerance_gib: float = 1.0
+    ) -> dict[str, float]:
+        """Hand the allocator's cache back, then wait until this card's free memory stops rising
+        (two readings ``interval_s`` apart within ``tolerance_gib``), at most ``max_wait_s``.
+        """
+        import torch
+
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        start = time.monotonic()
+        before = last = torch.cuda.mem_get_info()[0]
+        while time.monotonic() - start < max_wait_s:
+            time.sleep(interval_s)
+            free = torch.cuda.mem_get_info()[0]
+            settled = free - last < tolerance_gib * (1 << 30)
+            last = free
+            if settled:
+                break
+        return {
+            "waited_s": time.monotonic() - start,
+            "free_before_gib": before / (1 << 30),
+            "free_after_gib": last / (1 << 30),
+        }
+
     def ipc_tensor_handles_local(self) -> dict[str, Any]:
         """This rank's own share of a same-GPU weight sync (``weight_sync.backend: ipc_tensors``):
         CUDA IPC handles of the live parameters it syncs, keyed by its physical GPU. They stay
