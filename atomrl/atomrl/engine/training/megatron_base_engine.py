@@ -847,10 +847,11 @@ class MegatronBaseEngine(BaseEngine):
         """`_row_policy_loss`'s statistics for a row left out of the update for having no advantage:
         its loss tokens still count in ``ppo_kl_tok``, pg_clipfrac's denominator (none of them is
         clipped, and pi_old is the policy being updated, so its PPO-KL is 0), and its train-rollout
-        gap is taken against pi_old where the batch has it."""
+        gap is taken against pi_old where the batch has it. It counts as a row of zero loss in the
+        mean loss reported."""
         stats = {
             "loss": 0.0,
-            "n": 0,
+            "n": 1,
             "ppo_kl_sum": 0.0,
             "ppo_kl_tok": 0.0,
             "rc_kl_sum": 0.0,

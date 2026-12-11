@@ -1470,7 +1470,7 @@ def test_a_skipped_row_counts_in_pg_clipfrac_and_the_train_rollout_gap_as_a_trai
     _, trained = _dapo_row_loss(tensors, current.clone().requires_grad_(), False)
     skipped = _engine()._skipped_row_stats(tensors, 0, 0, 7)
 
-    assert skipped["n"] == 0 and skipped["loss"] == 0.0
+    assert skipped["n"] == 1 and skipped["loss"] == 0.0
     for key in ("ppo_kl_sum", "ppo_kl_tok", "clip_sum", "rc_kl_sum", "rc_kl_tok"):
         assert skipped[key] == pytest.approx(trained[key], abs=1e-6), key
     assert {k for k in skipped if k.startswith("mismatch_")} == {
