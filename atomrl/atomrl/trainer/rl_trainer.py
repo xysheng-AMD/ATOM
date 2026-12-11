@@ -5713,6 +5713,102 @@ class RLTrainer:
                 + "; ".join(reasons)
             )
 
+    def _pi_old_only_where_it_trains(self, step: int, bypassed: bool) -> bool:
+        """Whether the Ray path's log-prob pass computes pi_old only for the rows that train (those
+        with a loss token of nonzero advantage, the rest skip_zero_advantage leaves out of the
+        update). It needs the advantages from the rewards alone and nothing reading every row's
+        pi_old; otherwise every row's is computed, as without the switch."""
+        algo = self.config.algorithm
+        if (
+            not algo.skip_zero_advantage
+            or algo.score_zero_advantage_rows
+            or algo.old_log_prob_from_update
+            or bypassed
+        ):
+            return False
+        rc = self.config.quantization.rollout_correction
+        reasons = []
+        if str(algo.name).lower() not in ("dapo", "grpo"):
+            reasons.append(
+                f"algorithm {algo.name!r} may not take its advantages from the rewards alone"
+            )
+        if rc.rollout_is or getattr(rc, "rollout_rs", None):
+            reasons.append("rollout IS / RS weights read every row's pi_old")
+        if self._kl_ctrl is not None:
+            reasons.append("use_kl_in_reward reads pi_old before the advantages")
+        if self._train_infer_dump_due(step):
+            reasons.append("the train/infer dump writes every row's pi_old")
+        if self._r3_print_train_rollout_mismatch:
+            reasons.append(
+                "R3 verification compares every row's pi_old with the rollout"
+            )
+        if reasons and not getattr(self, "_pi_old_rows_warned", False):
+            self._pi_old_rows_warned = True
+            logger.warning(
+                "skip_zero_advantage: computing every row's pi_old (%s)",
+                "; ".join(reasons),
+            )
+        return not reasons
+
+    def _advantages_from_rewards(self, sequences, seq_mask, prompt_lengths, rewards):
+        """The advantages the batch will get, computed ahead of the log-prob pass from the rewards
+        and response lengths alone (all DAPO's and GRPO's estimators read)."""
+        response_mask = self._build_response_mask(sequences, seq_mask, prompt_lengths)
+        lengths = [
+            int(response_mask[i].sum().item()) for i in range(response_mask.shape[0])
+        ]
+        ahead = DataProto(
+            tensors={"rewards": rewards, "response_mask": response_mask},
+            meta={
+                "algorithm": self.config.algorithm.name,
+                "response_lengths": lengths,
+                "algo_config": self._to_plain_dict(self.config.algorithm),
+            },
+        )
+        return self._algorithm.compute_advantages(ahead).tensors["advantages"]
+
+    @staticmethod
+    def _rows_with_advantage(advantages, response_mask) -> torch.Tensor:
+        """The rows (bool [B], on the CPU) with a loss token of nonzero advantage: the ones the
+        engine trains under skip_zero_advantage (``MegatronBaseEngine._row_trains``)."""
+        mask = response_mask.detach().cpu() != 0
+        adv = advantages.detach().cpu()
+        if adv.dim() == 1:
+            return (adv != 0) & mask.any(dim=-1)
+        width = min(adv.shape[-1], mask.shape[-1])
+        return ((adv[..., :width] != 0) & mask[..., :width]).any(dim=-1)
+
+    def _compute_log_probs_on_rows(
+        self, wg, sequences, rows, *, attention_mask, rollout_routing=None
+    ):
+        """pi_old and entropy of the rows `rows` (bool [B]) marks, in [B, S] tensors that hold zeros
+        elsewhere, and the rows computed: every row when the marked ones are fewer than the
+        workers, each of which takes a share of the rows."""
+        idx = rows.nonzero(as_tuple=False).squeeze(-1)
+        if idx.numel() < wg.num_workers:
+            rows = torch.ones_like(rows)
+            idx = torch.arange(rows.shape[0])
+        logp, ent = self._compute_log_probs_with_worker_group(
+            wg,
+            sequences[idx.to(sequences.device)],
+            role="actor",
+            want_entropy=True,
+            attention_mask=attention_mask[idx.to(attention_mask.device)],
+            rollout_routing=(
+                [rollout_routing[i] for i in idx.tolist()]
+                if rollout_routing is not None
+                else None
+            ),
+        )
+        rows_on = idx.to(logp.device)
+        full = logp.new_zeros((rows.shape[0], logp.shape[-1]))
+        full[rows_on] = logp
+        if ent is not None:
+            full_ent = ent.new_zeros((rows.shape[0], ent.shape[-1]))
+            full_ent[rows_on.to(ent.device)] = ent
+            ent = full_ent
+        return full, ent, rows
+
     def _check_skip_zero_advantage(self) -> None:
         """``algorithm.skip_zero_advantage`` is the native Megatron engine's: elsewhere it would be
         ignored silently."""
@@ -6187,9 +6283,37 @@ class RLTrainer:
             self.observer.mark_stage(insight_stages.STAGE_OLD_LOG_PROB, step=step)
             if self.config.algorithm.skip_zero_advantage:
                 self._check_skip_zero_advantage()
+            pi_old_rows = None
+            if self._pi_old_only_where_it_trains(
+                step, _bypass_ray and rollout_lp is not None
+            ):
+                if rewards is None:
+                    rewards, responses = self._compute_rewards(
+                        sequences,
+                        seq_mask,
+                        prompt_lengths,
+                        ground_truths,
+                        num_generations,
+                    )
+                pi_old_rows = self._rows_with_advantage(
+                    self._advantages_from_rewards(
+                        sequences, seq_mask, prompt_lengths, rewards
+                    ),
+                    self._build_response_mask(sequences, seq_mask, prompt_lengths),
+                )
             if self.config.algorithm.old_log_prob_from_update:
                 self._check_old_log_prob_from_update(step, ray_path=True)
                 old_log_probs = entropy_full = None
+            elif pi_old_rows is not None:
+                old_log_probs, entropy_full, pi_old_rows = (
+                    self._compute_log_probs_on_rows(
+                        self._actor_wg,
+                        sequences,
+                        pi_old_rows,
+                        attention_mask=seq_mask,
+                        rollout_routing=rollout_ragged.get("rollout_routing"),
+                    )
+                )
             elif _bypass_ray and rollout_lp is not None:
                 old_log_probs = rollout_lp
                 entropy_full = None
@@ -6286,6 +6410,8 @@ class RLTrainer:
                 rollout_lp=rollout_lp,
                 rollout_ragged=rollout_ragged,
             )
+            if pi_old_rows is not None:
+                tensors["old_log_probs_rows"] = pi_old_rows
             batch = DataProto(
                 tensors=tensors,
                 meta={
@@ -6486,8 +6612,12 @@ class RLTrainer:
                 sum(response_lengths) / max(1, len(response_lengths))
             )
             # verl-aligned actor/entropy: token-weighted mean over response tokens.
+            if pi_old_rows is not None:
+                metrics["zero_adv/pi_old_rows"] = float(pi_old_rows.float().mean())
             if entropy_full is not None:
                 _em = response_mask.to(entropy_full.device).to(entropy_full.dtype)
+                if pi_old_rows is not None:
+                    _em = _em * pi_old_rows.to(_em.device, _em.dtype).unsqueeze(-1)
                 _ec = (
                     entropy_full[..., : _em.shape[-1]]
                     if entropy_full.shape[-1] != _em.shape[-1]

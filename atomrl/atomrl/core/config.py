@@ -836,6 +836,10 @@ class AlgorithmConfig:
     # gradient, and the loss is still normalized over the whole batch. Their tokens still count in
     # pg_clipfrac, and the train-rollout gap is taken against pi_old for them.
     skip_zero_advantage: bool = False
+    # With skip_zero_advantage the Ray path's log-prob pass computes pi_old only for the rows that
+    # train, so the train-rollout gap (rollout_corr, k3) covers those rows. On, it still computes
+    # every row's, a forward-only pass over the rows without advantage, and the gap covers them all.
+    score_zero_advantage_rows: bool = False
     # Policy loss registry (verl/trainer/ppo/core_algos.py L50-85)
     loss_mode: str = ""  # "" = use algorithm default; or "vanilla", "gspo", etc.
     loss_agg_mode: str = (

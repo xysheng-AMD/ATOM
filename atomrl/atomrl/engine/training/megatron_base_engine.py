@@ -43,6 +43,14 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
 
 
+def _has_pi_old(t, r) -> bool:
+    """Whether the batch's ``old_log_probs`` hold row `r`'s pi_old: with
+    ``algorithm.skip_zero_advantage`` the log-prob pass may leave out the rows without advantage,
+    and ``old_log_probs_rows`` marks the rows it computed."""
+    rows = t.get("old_log_probs_rows")
+    return rows is None or bool(rows[r])
+
+
 def _response_mask_is_token_indexed(tensors: dict[str, torch.Tensor]) -> bool:
     """Whether response_mask uses token columns [S], rather than log-prob columns [S-1]."""
     response_mask = tensors.get("response_mask")
@@ -866,7 +874,7 @@ class MegatronBaseEngine(BaseEngine):
             return stats
         tok = float(mask.sum())
         stats["ppo_kl_tok"] = tok
-        if cols["old_lp"] is not None and cols["rlp"] is not None:
+        if cols["old_lp"] is not None and cols["rlp"] is not None and _has_pi_old(t, r):
             from atomrl.workers.actor_worker import AtomActorWorker
 
             delta = (cols["rlp"] - cols["old_lp"]) * mask
@@ -934,6 +942,11 @@ class MegatronBaseEngine(BaseEngine):
         adv_t = t.get("advantages")
         if adv_t is None:
             return None, None
+        if not _has_pi_old(t, r):
+            raise RuntimeError(
+                f"row {r} trains but the batch left it out of the log-prob pass: "
+                "the rows skipped there must be the ones without advantage"
+            )
         if adv_t.dim() == 1:
             adv = adv_t[r].to(dev).view(1, 1).expand(1, Lm).float()
         else:

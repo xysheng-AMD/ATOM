@@ -1620,3 +1620,50 @@ def test_skipping_rows_without_advantage_is_refused_where_the_router_counts_ever
         else:
             with pytest.raises(ValueError, match=refused):
                 engine._update_plan(batch)
+
+
+def test_a_row_that_trains_without_pi_old_is_refused() -> None:
+    """The rows the log-prob pass leaves out must be ones without advantage; a row with advantage
+    there would train against a pi_old that was never computed."""
+    current, tensors = _policy_case(10)
+    tensors = {
+        **tensors,
+        "old_log_probs": current,
+        "old_log_probs_rows": torch.tensor([False]),
+    }
+    with pytest.raises(RuntimeError, match="left it out of the log-prob pass"):
+        _dapo_row_loss(tensors, current.clone().requires_grad_(), False)
+
+
+def test_a_row_without_pi_old_counts_its_tokens_but_not_a_train_rollout_gap() -> None:
+    _, tensors = _policy_case(12)
+    tensors = {
+        **tensors,
+        "advantages": torch.zeros(1, 6),
+        "old_log_probs": torch.zeros(1, 6),
+        "old_log_probs_rows": torch.tensor([False]),
+    }
+    stats = _engine()._skipped_row_stats(tensors, 0, 0, 7)
+    assert stats["ppo_kl_tok"] == 5.0 and stats["rc_kl_tok"] == 0.0
+    assert not any(k.startswith("mismatch_") for k in stats)
+
+
+def test_the_update_never_reads_pi_old_of_the_rows_it_leaves_out() -> None:
+    """With the log-prob pass leaving out the rows without advantage, their old_log_probs are
+    filler: the loss and every trained row's gradient are bit for bit those with their real pi_old.
+    """
+    batch = _zero_advantage_batch("dapo", "token-mean", skip=True)
+    _, loss, grads = _update_loss_and_grads(batch)
+    filler = _zero_advantage_batch("dapo", "token-mean", skip=True)
+    rows = torch.ones(filler.batch_size, dtype=torch.bool)
+    rows[[1, 3, 4]] = False
+    filler.tensors["old_log_probs"][~rows] = 0.0
+    filler.tensors["old_log_probs_rows"] = rows
+    plan, filler_loss, filler_grads = _update_loss_and_grads(filler)
+
+    assert [r[0] for r in plan.skipped] == [1, 3, 4]
+    assert torch.equal(filler_loss, loss)
+    for row, grad in grads.items():
+        assert (grad is None and filler_grads[row] is None) or torch.equal(
+            filler_grads[row], grad
+        )
