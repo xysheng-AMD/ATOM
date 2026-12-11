@@ -4828,6 +4828,8 @@ class RLTrainer:
             _bypass_mode = getattr(_rc_cfg, "bypass_mode", False)
             if self.config.algorithm.old_log_prob_from_update:
                 self._check_old_log_prob_from_update(step, ray_path=False)
+            if self.config.algorithm.skip_zero_advantage:
+                self._check_skip_zero_advantage()
 
             if _bypass_mode and rollout_lp_full is not None:
                 old_log_probs = (
@@ -5690,6 +5692,15 @@ class RLTrainer:
                 + "; ".join(reasons)
             )
 
+    def _check_skip_zero_advantage(self) -> None:
+        """``algorithm.skip_zero_advantage`` is the native Megatron engine's: elsewhere it would be
+        ignored silently."""
+        if self.config.policy.training_backend != "megatron_native":
+            raise ValueError(
+                "algorithm.skip_zero_advantage is implemented by the megatron_native backend only, not "
+                f"{self.config.policy.training_backend!r}"
+            )
+
     def _update_actor_with_ray(self, batch: DataProto) -> dict[str, float]:
         if self._actor_wg is None:
             raise RuntimeError("Ray actor worker group is not initialized.")
@@ -6153,6 +6164,8 @@ class RLTrainer:
 
             old_log_prob_t0 = time.time()
             self.observer.mark_stage(insight_stages.STAGE_OLD_LOG_PROB, step=step)
+            if self.config.algorithm.skip_zero_advantage:
+                self._check_skip_zero_advantage()
             if self.config.algorithm.old_log_prob_from_update:
                 self._check_old_log_prob_from_update(step, ray_path=True)
                 old_log_probs = entropy_full = None

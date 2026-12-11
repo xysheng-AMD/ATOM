@@ -2343,6 +2343,23 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if am is None:
             am = torch.ones_like(seqs)
         rows = self._collect_rows(seqs, am)
+        skipped = []
+        if _cfg("skip_zero_advantage", False):
+            if (
+                float(_cfg("kl_coeff", 0.0)) > 0.0
+                and t.get("ref_log_probs") is not None
+            ):
+                raise ValueError(
+                    "algorithm.skip_zero_advantage: a KL term gives rows without advantage a gradient"
+                )
+            if self._r3_enabled:
+                raise ValueError(
+                    "algorithm.skip_zero_advantage: moe.r3 replays the routes of every row"
+                )
+            kept = []
+            for row in rows:
+                (kept if self._row_trains(t, *row) else skipped).append(row)
+            rows = kept
         mbs = self._build_microbatches(seqs, rows)
         # MoE: lockstep the microbatch count across the EP group (all-to-all).
         mbs = self._pad_mbs_for_ep(mbs)
@@ -2539,6 +2556,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return {"grad_norm": gn, "lr": lr, **streamed_metrics}
 
         # Aggregate metrics on the last stage (where losses were computed).
+        skipped_tok = 0.0
+        for row in skipped:
+            losses.append(self._skipped_row_stats(t, *row))
+            skipped_tok += losses[-1]["ppo_kl_tok"]
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = clip_sum = 0.0
         on_policy_sums = dict.fromkeys(_ON_POLICY_STATS, 0.0)
         n_rows = 0
@@ -2560,6 +2581,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
             "grad_norm": gn,
             **streamed_metrics,
         }
+        if _cfg("skip_zero_advantage", False):
+            metrics["zero_adv/skipped_rows"] = float(len(skipped))
+            metrics["zero_adv/skipped_tokens"] = skipped_tok
         if ppo_kl_tok > 0:
             metrics["ppo_kl_sum"] = ppo_kl_sum
             metrics["ppo_kl_tok"] = ppo_kl_tok

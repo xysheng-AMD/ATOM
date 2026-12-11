@@ -831,6 +831,11 @@ class AlgorithmConfig:
     # policy being updated: the ratio is 1 and the gradient the same. The trainer refuses it where
     # pi_old would differ from that policy or is read before the update.
     old_log_prob_from_update: bool = False
+    # Leave out of the update the rows with no loss token of nonzero advantage (a GRPO group that
+    # is all right or all wrong): without a KL or entropy term they add exactly zero to the
+    # gradient, and the loss is still normalized over the whole batch. Their tokens still count in
+    # pg_clipfrac, and the train-rollout gap is taken against pi_old for them.
+    skip_zero_advantage: bool = False
     # Policy loss registry (verl/trainer/ppo/core_algos.py L50-85)
     loss_mode: str = ""  # "" = use algorithm default; or "vanilla", "gspo", etc.
     loss_agg_mode: str = (

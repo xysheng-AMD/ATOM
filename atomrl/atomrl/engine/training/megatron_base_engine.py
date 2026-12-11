@@ -793,6 +793,87 @@ class MegatronBaseEngine(BaseEngine):
         ent = torch.cat(ents, dim=0) if want_entropy else None
         return lp, ent
 
+    @staticmethod
+    def _row_columns(t, r, start, Lm, dev) -> dict:
+        """The per-token columns of row `r` from `start` that its loss reads -- ``old_lp``,
+        ``mask`` (float), ``adv``, ``ris``, ``ref_lp``, ``rlp``, None where the batch has none --
+        cut to their common width (at most `Lm`, the row's log-prob columns), kept as ``width``.
+        """
+
+        def _col(name, shift):
+            x = t.get(name)
+            if x is None:
+                return None
+            x = x[r].to(dev)
+            s0 = start + (1 if shift else 0)
+            return x[s0:].reshape(1, -1)
+
+        cols = {
+            "old_lp": _col("old_log_probs", shift=False),
+            # Trainer masks are normally width S-1 and already aligned to log-prob
+            # columns. Preserve compatibility with token-indexed width-S masks.
+            "mask": _col("response_mask", shift=_response_mask_is_token_indexed(t)),
+            "ris": _col("rollout_is_weights", shift=False),
+            "ref_lp": _col("ref_log_probs", shift=False),
+            "rlp": _col("rollout_log_probs", shift=False),
+        }
+        adv_t = t.get("advantages")
+        if adv_t is None:
+            cols["adv"] = None
+        elif adv_t.dim() == 1:
+            cols["adv"] = adv_t[r].to(dev).view(1, 1).expand(1, Lm).float()
+        else:
+            cols["adv"] = adv_t[r].to(dev)[start:].reshape(1, -1).float()
+        width = min([Lm] + [v.shape[-1] for v in cols.values() if v is not None])
+        cols = {k: (v[..., :width] if v is not None else None) for k, v in cols.items()}
+        if cols["mask"] is not None:
+            cols["mask"] = cols["mask"].float()
+        cols["width"] = width
+        return cols
+
+    def _row_trains(self, t, r, start, length) -> bool:
+        """Whether row `r` (`length` tokens from `start`) has a loss token of nonzero advantage.
+        Without a KL or entropy term, a row without one adds exactly zero to the gradient.
+        """
+        cols = self._row_columns(t, r, start, length - 1, torch.device("cpu"))
+        if cols["adv"] is None:
+            return False
+        nonzero = cols["adv"] != 0
+        if cols["mask"] is not None:
+            nonzero &= cols["mask"] != 0
+        return bool(nonzero.any())
+
+    def _skipped_row_stats(self, t, r, start, length) -> dict:
+        """`_row_policy_loss`'s statistics for a row left out of the update for having no advantage:
+        its loss tokens still count in ``ppo_kl_tok``, pg_clipfrac's denominator (none of them is
+        clipped, and pi_old is the policy being updated, so its PPO-KL is 0), and its train-rollout
+        gap is taken against pi_old where the batch has it."""
+        stats = {
+            "loss": 0.0,
+            "n": 0,
+            "ppo_kl_sum": 0.0,
+            "ppo_kl_tok": 0.0,
+            "rc_kl_sum": 0.0,
+            "rc_kl_tok": 0.0,
+            "sc": {},
+            **dict.fromkeys(_ON_POLICY_STATS, 0.0),
+            "clip_sum": 0.0,
+        }
+        cols = self._row_columns(t, r, start, length - 1, torch.device("cpu"))
+        mask = cols["mask"]
+        if mask is None:
+            return stats
+        tok = float(mask.sum())
+        stats["ppo_kl_tok"] = tok
+        if cols["old_lp"] is not None and cols["rlp"] is not None:
+            from atomrl.workers.actor_worker import AtomActorWorker
+
+            delta = (cols["rlp"] - cols["old_lp"]) * mask
+            stats["rc_kl_sum"] = float(delta.sum())
+            stats["rc_kl_tok"] = tok
+            stats.update(AtomActorWorker._mismatch_metrics(delta, mask, tok))
+        return stats
+
     def _row_policy_loss(
         self,
         t,

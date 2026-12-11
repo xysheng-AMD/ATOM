@@ -1411,3 +1411,92 @@ def test_moe_dispatcher_kwargs_mori_explicit_heap_and_kernel() -> None:
     )
     assert kwargs["moe_mori_max_tokens_per_rank"] == 4096
     assert kwargs["moe_mori_kernel_type"] == "intranode"
+
+
+def _engine():
+    return object.__new__(MegatronBaseEngine)
+
+
+def test_a_row_without_advantage_adds_exactly_zero_to_the_gradient() -> None:
+    """What lets algorithm.skip_zero_advantage leave such a row out of the update: with no KL or
+    entropy term its loss has no gradient, the dual clip included."""
+    current, tensors = _policy_case(4)
+    tensors["advantages"] = torch.zeros(1, 6)
+    old = current + 0.3 * torch.randn(1, 6, generator=torch.Generator().manual_seed(5))
+    token_lp = current.clone().requires_grad_()
+    loss, _ = _dapo_row_loss({**tensors, "old_log_probs": old}, token_lp, False)
+    loss.backward()
+
+    assert torch.equal(token_lp.grad, torch.zeros(1, 6))
+
+
+def test_a_row_trains_only_with_a_loss_token_of_nonzero_advantage() -> None:
+    mask = torch.tensor([[0, 1, 1, 1, 1, 1]])
+    cases = [
+        (
+            {"advantages": torch.tensor([[2.0, 0, 0, 0, 0, 0]]), "response_mask": mask},
+            False,
+        ),
+        (
+            {
+                "advantages": torch.tensor([[0, 0, 0, 0, -0.5, 0]]),
+                "response_mask": mask,
+            },
+            True,
+        ),
+        (
+            {
+                "advantages": torch.tensor([[0, 1.0, 1.0, 1.0, 1.0, 1.0]]),
+                "response_mask": torch.zeros(1, 6),
+            },
+            False,
+        ),
+        ({"advantages": torch.zeros(1), "response_mask": mask}, False),
+        ({"advantages": torch.tensor([0.25]), "response_mask": mask}, True),
+        ({"response_mask": mask}, False),
+    ]
+    for tensors, trains in cases:
+        assert _engine()._row_trains(tensors, 0, 0, 7) is trains, tensors
+
+
+def test_a_skipped_row_counts_in_pg_clipfrac_and_the_train_rollout_gap_as_a_trained_one() -> (
+    None
+):
+    """A row without advantage left out of the update keeps the statistics the update would have
+    given it: pi_old is the policy being updated, so its log-probs stand in for the forward.
+    """
+    current, tensors = _policy_case(7)
+    tensors = {**tensors, "advantages": torch.zeros(1, 6), "old_log_probs": current}
+    _, trained = _dapo_row_loss(tensors, current.clone().requires_grad_(), False)
+    skipped = _engine()._skipped_row_stats(tensors, 0, 0, 7)
+
+    assert skipped["n"] == 0 and skipped["loss"] == 0.0
+    for key in ("ppo_kl_sum", "ppo_kl_tok", "clip_sum", "rc_kl_sum", "rc_kl_tok"):
+        assert skipped[key] == pytest.approx(trained[key], abs=1e-6), key
+    assert {k for k in skipped if k.startswith("mismatch_")} == {
+        k for k in trained if k.startswith("mismatch_")
+    }
+    for key in (k for k in trained if k.startswith("mismatch_")):
+        assert skipped[key] == pytest.approx(trained[key], abs=1e-6), key
+
+
+def test_without_pi_old_a_skipped_row_counts_its_tokens_but_no_gap() -> None:
+    _, tensors = _policy_case(8)
+    tensors["advantages"] = torch.zeros(1, 6)
+    stats = _engine()._skipped_row_stats(tensors, 0, 0, 7)
+    assert (
+        stats["ppo_kl_tok"] == 5.0
+        and stats["rc_kl_tok"] == 0.0
+        and stats["clip_sum"] == 0.0
+    )
+
+
+def test_skipping_rows_without_advantage_is_refused_off_the_native_engine() -> None:
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(policy=SimpleNamespace(training_backend="fsdp"))
+    with pytest.raises(ValueError, match="megatron_native"):
+        trainer._check_skip_zero_advantage()
+    trainer.config.policy.training_backend = "megatron_native"
+    trainer._check_skip_zero_advantage()
