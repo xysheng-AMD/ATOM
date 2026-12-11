@@ -272,6 +272,8 @@ class MegatronConfig:
     # Dynamic-batch packing: concat multiple sequences into one packed TE forward.
     enable_dynamic_batch: bool = False
     max_tokens_per_gpu: int = 0  # per-forward token budget (0 -> 21504)
+    # The log-prob forward's budget (0 -> max_tokens_per_gpu).
+    log_prob_max_tokens_per_gpu: int = 0
     # Main's native-Megatron initialization controls. Keep these available
     # without replacing the DSV4 engine's scheduling/offload controls below.
     dist_checkpoint_path: str | None = None
@@ -298,6 +300,60 @@ class MegatronConfig:
     num_layers_in_last_pipeline_stage: int | None = None
     # R3 routing replay (MoE only)
     moe_enable_routing_replay: bool = False
+    # DeepSeek-V4.1: the rollout's activation quantization points the training
+    # forward reproduces (``QuantPoints`` field -> bool); unset ones keep the
+    # release's.
+    dsv41_quant_points: dict | None = None
+    # DeepSeek-V4.1 LoRA (``models.deepseek_v41.lora.LoRASpec``): rank, alpha, targets, merge.
+    # Unset or rank 0: the non-expert parameters train in full.
+    dsv41_lora: dict | None = None
+    # DeepSeek-V4.1: add the sparse-attention kv gradient up in a fixed order (a sort-based
+    # index_put, 74% of the GPU time of a 2K-position update) rather than with atomics. Forwards
+    # and log-probs are deterministic either way; only that gradient's rounding varies run to run.
+    dsv41_deterministic_kv_grad: bool = False
+    # DeepSeek-V4.1: break ties in the expert routing's and the sparse attention's top-k to the
+    # lowest index (a stable sort). Some ROCm torch builds pick among equal scores differently from
+    # one call to the next, which leaves even the log-prob forward nondeterministic.
+    dsv41_stable_topk: bool = True
+    # DeepSeek-V4.1 with recompute_granularity full: also checkpoint each part of a layer inside
+    # its recompute (Engram, the attention half, the FFN half). Holds one part's activations at a
+    # time rather than the layer's (~98 GB a layer at 64K positions) for a third forward of each.
+    dsv41_recompute_parts: bool = True
+    # DeepSeek-V4.1: "atom" runs the sparse attention of the log-prob forward (no gradient: the
+    # old-policy log-probs) through ATOM's BF16 prefill kernel instead of this model's fp32 gather.
+    dsv41_logprob_attention: str = "reference"
+    # DeepSeek-V4.1: "atom" runs the log-prob forward's hyper-connection seams (the old-policy
+    # log-probs, no gradient) as ATOM's delayed-mHC kernel; the update keeps this model's.
+    dsv41_logprob_mhc: str = "reference"
+    # DeepSeek-V4.1: torch.compile the hyper-connection split (a 20-round Sinkhorn on [.., 4, 4],
+    # ~110 small kernels a call, twice a layer) in the training process.
+    dsv41_compile_hc: bool = False
+    # DeepSeek-V4.1: run the fp32 GEMMs whose operands are bf16 values (the compressor's
+    # projections, the output head) as bf16 GEMMs that accumulate and return fp32, ~6x faster
+    # with the same result up to summation order; their gradients take two bf16 GEMMs each.
+    dsv41_bf16_gemm: bool = False
+    # DeepSeek-V4.1: run the sparse attention (forward and backward) as fused Triton kernels,
+    # which round P to bf16 before P.V, instead of the fp32 gather (~5x faster, a third of its
+    # memory at an update chunk; ~2e-3 from it, as ATOM's prefill kernel is).
+    dsv41_sparse_attention_kernel: bool = False
+    # DeepSeek-V4.1: run the hyper-connections (mHC), forward and backward, as fused Triton kernels
+    # instead of ~100 small ops a sublayer (hc_pre bit for bit, the rest an fp32 rounding apart).
+    dsv41_mhc_kernel: bool = False
+    # DeepSeek-V4.1: replicas of the frozen routed experts on the EP ranks with the least load, to
+    # even out the experts' work: {"slots": replicas a rank, "counts": a JSON of each layer's tokens
+    # per expert (what ATOMRL_EXPERT_COUNTS writes), "min_imbalance": only the layers whose busiest
+    # rank carries at least this times the mean (default 1.0)}. Only with LoRA (frozen experts).
+    dsv41_expert_replicas: dict | None = None
+    # Return the allocator's cache to the device after the log-prob forward and before the
+    # optimizer step. With a colocated rollout that sleeps, what the passes leave cached is the
+    # room it wakes into: the log-prob pass's cache otherwise stacks under the update's, and the
+    # optimizer's first step places its states in the update's cached segments, which then stay
+    # held for good (13 GiB of a V4.1 rank's 160 at one sequence a microbatch).
+    empty_cache_between_passes: bool = False
+    # Microbatches of one update in each pipeline schedule (unset: all of them). The
+    # first stage holds the activations of up to PP microbatches at once; schedules of
+    # one microbatch keep it to one, at the cost of no overlap between microbatches.
+    microbatches_per_schedule: int | None = None
 
 
 @dataclass
@@ -1025,6 +1081,9 @@ class WeightSyncConfig:
     bucket_size_mb: int = 1024
     timeout_s: int = 600
     verify_full_load: bool = True
+    # Colocated vLLM, DeepSeek-V4: send each rollout TP rank only its slice of
+    # every routed expert instead of the whole tensor for vLLM to cut.
+    expert_tp_slice: bool = False
     fp8_quantize: bool = (
         False  # Quantize BF16 weights to FP8 per-block before sync (halves transfer size)
     )

@@ -1,0 +1,541 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""DeepSeek-V4.1 on the native engine: how it is recognised, built and exported.
+
+The model itself is checked against the release in ``tests/unit/models/deepseek_v41``;
+these pin the glue the engine relies on.
+"""
+
+import ast
+import inspect
+from pathlib import Path
+
+import pytest
+import torch
+from atomrl.engine.training import model_specs
+from atomrl.engine.training.bridges import dsv41
+from atomrl.engine.training.model_registry import MODEL_REGISTRY
+
+V41_RELEASE = {
+    "model_type": "deepseek_v41",
+    "architectures": ["DeepseekV41ForCausalLM"],
+    "text_config": {
+        "model_type": "deepseek_v41_text",
+        "hidden_size": 5120,
+        "num_attention_heads": 64,
+        "num_hidden_layers": 40,
+        "n_routed_experts": 384,
+    },
+    "vision_config": {},
+}
+DSV4 = {
+    "model_type": "deepseek_v4",
+    "architectures": ["DeepseekV4ForCausalLM"],
+    "n_routed_experts": 256,
+}
+
+
+def test_v41_resolves_to_its_own_spec_although_dsv4_detection_matches_it_too():
+    assert MODEL_REGISTRY.resolve(V41_RELEASE, {}).name == "deepseek_v41"
+    assert MODEL_REGISTRY.resolve(V41_RELEASE["text_config"], {}).name == "deepseek_v41"
+    assert MODEL_REGISTRY.resolve(DSV4, {}).name == "deepseek_v4"
+
+
+def test_the_engine_sees_the_language_model_config():
+    spec = MODEL_REGISTRY.resolve(V41_RELEASE, {})
+    text = spec.language_config(V41_RELEASE)
+    assert text is V41_RELEASE["text_config"]
+    assert spec.resolve_has_experts(text, {}) is True
+
+
+def test_v41_builds_its_own_model_and_batches_a_microbatch_by_padding():
+    spec = MODEL_REGISTRY.resolve(V41_RELEASE, {})
+    assert spec.build_model is dsv41.build_dsv41_model
+    assert spec.caps.supports_dynamic_batch is True
+    assert spec.caps.pads_packed_sequences is True
+    assert spec.caps.packed_stream_is_single_sequence is True
+    assert spec.caps.requires_pipeline_forward is True
+    assert spec.build_layer_spec is None and spec.sequence_alignment is None
+
+
+def test_the_engine_applies_language_config_and_build_model():
+    from atomrl.engine.training import megatron_native_engine
+
+    src = inspect.getsource(megatron_native_engine.MegatronNativeEngine.initialize)
+    assert "self._spec.language_config(hf)" in src
+    assert "self._spec.build_model(self, hf, tfcfg)" in src
+
+
+def test_the_config_builder_takes_every_keyword_the_engine_passes():
+    from atomrl.engine.training import megatron_native_engine
+
+    tree = ast.parse(Path(megatron_native_engine.__file__).read_text())
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "build_config"
+    ]
+    params = inspect.signature(dsv41.build_dsv41_config).parameters
+    assert calls
+    for call in calls:
+        assert [kw.arg for kw in call.keywords if kw.arg not in params] == []
+
+
+@pytest.mark.parametrize("parallel", [{"tp": 2}, {"cp": 2}, {"etp": 2}])
+def test_only_expert_and_pipeline_parallelism(parallel):
+    sizes = {"tp": 1, "pp": 1, "cp": 1, "ep": 8, "etp": 1, "sp": False, **parallel}
+    with pytest.raises(NotImplementedError, match="replicates its non-expert weights"):
+        dsv41.build_dsv41_config(V41_RELEASE["text_config"], {}, **sizes)
+
+
+def test_stages_split_the_layers_evenly():
+    assert [dsv41.stage_layers(40, 2, r) for r in range(2)] == [(0, 20), (20, 40)]
+
+
+def test_parameters_go_out_under_their_checkpoint_names():
+    t = torch.arange(12.0).view(6, 2)
+    assert dsv41.checkpoint_names("stage.layers.3.attn.wq_a.weight", t) == [
+        ("layers.3.attn.wq_a.weight", t)
+    ]
+    assert dsv41.checkpoint_names("module.stage.head.weight", t) == [("head.weight", t)]
+    ((name, got),) = dsv41.checkpoint_names("stage.layers.3.ffn.layer.router.weight", t)
+    assert name == "layers.3.ffn.gate.weight" and got is t
+    (n1, w1), (n3, w3) = dsv41.checkpoint_names(
+        "stage.layers.3.ffn.layer.shared_experts.linear_fc1.weight", t
+    )
+    assert (n1, n3) == (
+        "layers.3.ffn.shared_experts.w1.weight",
+        "layers.3.ffn.shared_experts.w3.weight",
+    )
+    assert torch.equal(w1, t[:3]) and torch.equal(w3, t[3:])
+    assert dsv41.checkpoint_names(
+        "stage.layers.3.ffn.layer.shared_experts.linear_fc2.weight", t
+    )[0][0] == ("layers.3.ffn.shared_experts.w2.weight")
+    with pytest.raises(KeyError, match="no checkpoint name"):
+        dsv41.checkpoint_names("stage.layers.3.ffn.layer.experts.linear_fc1.weight0", t)
+
+
+def test_only_trained_parameters_are_exported(monkeypatch):
+    from megatron.core import parallel_state as mpu
+
+    module = torch.nn.Module()
+    module.stage = torch.nn.Module()
+    module.stage.norm = torch.nn.Linear(2, 2, bias=False)
+    module.stage.frozen = torch.nn.Linear(2, 2, bias=False)
+    module.stage.frozen.weight.requires_grad_(False)
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+
+    class Engine:
+        pass
+
+    engine = Engine()
+    engine.module = module
+    assert [n for n, _ in dsv41.export_dsv41(engine)] == ["norm.weight"]
+
+
+def _lora_engine(monkeypatch, merge):
+    from atomrl.models.deepseek_v41 import lora
+    from atomrl.models.deepseek_v41.model import DSV41Model
+    from megatron.core import parallel_state as mpu
+    from tests.unit.models.deepseek_v41.test_model_vs_reference import (
+        _config,
+        _init,
+        _token_map,
+    )
+    from tests.unit.models.deepseek_v41.test_stage import _rows
+
+    stage = DSV41Model(_config(_rows()), token_map=torch.tensor(_token_map()))
+    with torch.no_grad():
+        _init(stage, 0)
+    lora.attach(
+        stage,
+        lora.LoRASpec(
+            rank=4, alpha=4, targets=("attn.wq_a", "ffn.shared_experts.w3"), merge=merge
+        ),
+    )
+    module = torch.nn.Module()
+    module.stage = stage
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+
+    class Engine:
+        pass
+
+    engine = Engine()
+    engine.module = module
+    return engine
+
+
+def test_with_lora_a_sync_sends_the_adapted_base_weights_merged(monkeypatch):
+    names = [n for n, _ in dsv41.export_dsv41(_lora_engine(monkeypatch, merge=True))]
+    assert names == [
+        n
+        for i in range(8)
+        for n in (
+            f"layers.{i}.attn.wq_a.weight",
+            f"layers.{i}.ffn.shared_experts.w3.weight",
+        )
+    ]
+
+
+def test_with_lora_unmerged_a_sync_sends_the_adapters(monkeypatch):
+    names = [n for n, _ in dsv41.export_dsv41(_lora_engine(monkeypatch, merge=False))]
+    assert names == [
+        f"layers.{i}.{t}.lora_{ab}.weight"
+        for i in range(8)
+        for t in ("attn.wq_a", "ffn.shared_experts.w3")
+        for ab in "AB"
+    ]
+
+
+def test_a_lora_model_checkpoints_its_adapters_alone(monkeypatch):
+    """The base is the release, loaded again at start; with the routed experts it is ~1.1 TB."""
+    from types import SimpleNamespace
+
+    from megatron.core.transformer import utils as megatron_utils
+
+    monkeypatch.setattr(
+        megatron_utils,
+        "make_sharded_tensors_for_checkpoint",
+        lambda sd, prefix, sharded_offsets=(): {prefix + k: v for k, v in sd.items()},
+    )
+    cls = dsv41.megatron_model_class()
+    saved = cls(SimpleNamespace(), _lora_engine(monkeypatch, merge=True).module.stage)
+    restored = cls(
+        SimpleNamespace(), _lora_engine(monkeypatch, merge=True).module.stage
+    )
+    with torch.no_grad():
+        for name, p in saved.named_parameters():
+            if name.endswith("lora_B.weight"):
+                p.fill_(0.5)
+
+    state = {k: v.detach().clone() for k, v in saved.sharded_state_dict().items()}
+    assert state and all(".lora." in k for k in state)
+    assert len(state) == sum(1 for n, p in saved.named_parameters() if p.requires_grad)
+    restored.load_state_dict(state)
+    for name, p in restored.named_parameters():
+        if ".lora." in name:
+            assert torch.equal(p, dict(saved.named_parameters())[name]), name
+    with pytest.raises(RuntimeError, match="LoRA state mismatch"):
+        restored.load_state_dict({**state, "stage.head.weight": torch.zeros(1)})
+
+
+def test_routed_expert_adapters_neither_sync_nor_checkpoint_yet(monkeypatch):
+    from types import SimpleNamespace
+
+    from atomrl.models.deepseek_v41.lora import ROUTED_EXPERTS, TARGETS, LoRASpec
+    from megatron.core import parallel_state as mpu
+
+    stage = torch.nn.Module()
+    stage.lora_spec = LoRASpec(
+        rank=4, alpha=4, targets=(*TARGETS, ROUTED_EXPERTS), merge=False
+    )
+    stage.pre_process = stage.post_process = True
+    module = torch.nn.Module()
+    module.stage = stage
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+
+    with pytest.raises(NotImplementedError, match="weight sync of LoRA on ffn.experts"):
+        list(dsv41.export_dsv41(SimpleNamespace(module=module)))
+    model = dsv41.megatron_model_class()(SimpleNamespace(), stage)
+    with pytest.raises(NotImplementedError, match="checkpoint of LoRA on ffn.experts"):
+        model.sharded_state_dict()
+    with pytest.raises(NotImplementedError, match="checkpoint of LoRA on ffn.experts"):
+        model.load_state_dict({})
+
+
+def test_the_spec_is_registered_from_the_bridge():
+    assert model_specs.DSV41.export_weights is dsv41.export_dsv41
+
+
+def test_two_wrapped_stages_hand_the_stream_over_as_the_schedule_does():
+    """What Megatron's schedule does between stages: the first stage's output
+    becomes the second's input through ``set_input_tensor``, and the forward is
+    called with the engine's keywords (whose packing V4.1 ignores)."""
+    from types import SimpleNamespace
+
+    from atomrl.models.deepseek_v41.model import DSV41Model, DSV41Stage
+    from tests.unit.models.deepseek_v41.test_model_vs_reference import (
+        SEQLEN,
+        TINY,
+        _config,
+        _init,
+        _token_map,
+    )
+    from tests.unit.models.deepseek_v41.test_stage import _rows
+
+    whole = DSV41Model(_config(_rows()), token_map=torch.tensor(_token_map()))
+    with torch.no_grad():
+        _init(whole, 0)
+    cls, config = dsv41.megatron_model_class(), SimpleNamespace()
+    first = cls(config, DSV41Stage(whole.cfg, 0, 4, token_map=whole.hasher.token_map))
+    last = cls(config, DSV41Stage(whole.cfg, 4, 8))
+    for m in (first, last):
+        m.stage.load_state_dict(
+            {k: v for k, v in whole.state_dict().items() if k in m.stage.state_dict()}
+        )
+    ids = torch.randint(
+        0, TINY["vocab_size"], (1, SEQLEN), generator=torch.Generator().manual_seed(1)
+    )
+    kwargs = {
+        "position_ids": None,
+        "attention_mask": None,
+        "packed_seq_params": object(),
+    }
+
+    with torch.no_grad():
+        stream = first(input_ids=ids, **kwargs)
+        last.set_input_tensor([stream])
+        hidden = last(
+            input_ids=ids, **kwargs
+        )  # the engine applies the head (output_head)
+        got = torch.nn.functional.linear(
+            hidden, dsv41.output_head(SimpleNamespace(module=last))
+        )
+        want = whole(ids)
+
+    assert (
+        first.pre_process,
+        first.post_process,
+        last.pre_process,
+        last.post_process,
+    ) == (True, False, False, True)
+    assert torch.equal(got, want)
+
+
+def _wrapped_whole_model(lora_spec=None):
+    from types import SimpleNamespace
+
+    from atomrl.models.deepseek_v41 import lora
+    from atomrl.models.deepseek_v41.model import DSV41Model
+    from tests.unit.models.deepseek_v41.test_model_vs_reference import (
+        _config,
+        _init,
+        _token_map,
+    )
+    from tests.unit.models.deepseek_v41.test_stage import _rows
+
+    whole = DSV41Model(_config(_rows()), token_map=torch.tensor(_token_map()))
+    with torch.no_grad():
+        _init(whole, 0)
+    if lora_spec is not None:
+        lora.attach(whole, lora_spec)
+        with torch.no_grad():
+            for name, p in whole.named_parameters():
+                if name.endswith("lora_B.weight"):
+                    p.copy_(
+                        0.1
+                        * torch.randn(
+                            p.shape, generator=torch.Generator().manual_seed(len(name))
+                        )
+                    )
+    return dsv41.megatron_model_class()(SimpleNamespace(), whole)
+
+
+def _packed(seqs):
+    """What ``_pp_forward_model`` hands V4.1 for a microbatch: the sequences end to end, and
+    their boundaries (CP=1, and V4.1 needs no alignment tail)."""
+    from types import SimpleNamespace
+
+    ends = torch.tensor([s.numel() for s in seqs]).cumsum(0)
+    cu = torch.cat([torch.zeros(1, dtype=torch.long), ends]).to(torch.int32)
+    return torch.cat(seqs).unsqueeze(0), SimpleNamespace(cu_seqlens_q=cu)
+
+
+def _three_sequences():
+    from tests.unit.models.deepseek_v41.test_model_vs_reference import SEQLEN, TINY
+
+    g = torch.Generator().manual_seed(3)
+    # 5 is shorter than the window (8) and holds fewer compressed positions than index_topk
+    # (4), so padding it changes how many slots the window and the indexer pick
+    return [
+        torch.randint(0, TINY["vocab_size"], (n,), generator=g)
+        for n in (SEQLEN, SEQLEN - 7, 5)
+    ]
+
+
+@pytest.fixture
+def stable_topk(monkeypatch):
+    from atomrl.models.deepseek_v41 import ops
+
+    monkeypatch.setattr(
+        ops, "STABLE_TOPK", True
+    )  # what the engine sets (dsv41_stable_topk)
+
+
+def test_several_sequences_in_a_microbatch_compute_what_each_computes_alone(
+    stable_topk,
+):
+    m, seqs = _wrapped_whole_model(), _three_sequences()
+    with torch.no_grad():
+        got = m(input_ids=_packed(seqs)[0], packed_seq_params=_packed(seqs)[1])
+        alone = torch.cat(
+            [
+                m(input_ids=s.unsqueeze(0), packed_seq_params=_packed([s])[1])
+                for s in seqs
+            ],
+            dim=1,
+        )
+    assert (
+        got.shape == alone.shape == (1, sum(s.numel() for s in seqs), m.stage.cfg.dim)
+    )
+    torch.testing.assert_close(got, alone)
+
+
+def test_a_padded_microbatch_trains_the_adapters_as_its_sequences_do_alone(stable_topk):
+    from atomrl.models.deepseek_v41 import lora
+
+    spec = lora.LoRASpec(
+        rank=4, alpha=4, targets=("attn.wq_a", "attn.wo_b", "ffn.shared_experts.w3")
+    )
+    seqs = _three_sequences()
+    tokens = sum(s.numel() for s in seqs)
+    weights = torch.randn(
+        1,
+        tokens,
+        _wrapped_whole_model().stage.cfg.dim,
+        generator=torch.Generator().manual_seed(5),
+    )
+
+    def grads(batched):
+        m = _wrapped_whole_model(spec)
+        if batched:
+            hidden = m(input_ids=_packed(seqs)[0], packed_seq_params=_packed(seqs)[1])
+        else:
+            hidden = torch.cat(
+                [
+                    m(input_ids=s.unsqueeze(0), packed_seq_params=_packed([s])[1])
+                    for s in seqs
+                ],
+                dim=1,
+            )
+        (hidden * weights).sum().backward()
+        return {n: p.grad.float() for n, p in m.named_parameters() if ".lora_" in n}
+
+    got, want = grads(True), grads(False)
+    assert got.keys() == want.keys() and len(got) == 8 * 3 * 2
+    for name, g in want.items():
+        assert g.norm() > 0, name
+        # bf16 parameters: one rounding of the summed gradient differs, nothing more
+        assert (got[name] - g).norm() / g.norm() < 1e-2, name
+
+
+def test_a_stage_that_hands_over_a_stream_takes_one_sequence_per_microbatch():
+    from types import SimpleNamespace
+
+    from atomrl.models.deepseek_v41.model import DSV41Stage
+
+    whole = _wrapped_whole_model().stage
+    first = dsv41.megatron_model_class()(
+        SimpleNamespace(), DSV41Stage(whole.cfg, 0, 4, token_map=whole.hasher.token_map)
+    )
+    seqs = _three_sequences()
+    with torch.no_grad(), pytest.raises(NotImplementedError, match="only at PP=1"):
+        first(input_ids=_packed(seqs)[0], packed_seq_params=_packed(seqs)[1])
+
+
+def test_a_padded_bin_costs_its_rows_times_its_longest():
+    from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+
+    bins = MegatronNativeEngine._build_padded_bins(
+        [100, 400, 390, 50, 380, 900], budget=800
+    )
+    assert bins == [[5], [1, 2], [4, 0], [3]]
+    lengths = [100, 400, 390, 50, 380, 900]
+    for b in bins[1:]:
+        assert len(b) * max(lengths[i] for i in b) <= 800
+
+
+@pytest.mark.parametrize(
+    "update_budget,log_prob_budget,want_update,want_log_probs",
+    [(10240, 0, 10240, 10240), (10240, 20480, 10240, 20480), (0, 0, 21504, 21504)],
+)
+def test_the_log_prob_forward_packs_to_its_own_budget(
+    update_budget, log_prob_budget, want_update, want_log_probs
+):
+    from types import SimpleNamespace
+
+    from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+
+    engine = SimpleNamespace(
+        _max_tokens_per_gpu=update_budget, _log_prob_max_tokens_per_gpu=log_prob_budget
+    )
+    assert MegatronNativeEngine._microbatch_budget(engine) == want_update
+    assert (
+        MegatronNativeEngine._microbatch_budget(engine, log_probs=True)
+        == want_log_probs
+    )
+    assert "_build_microbatches(seqs, rows, log_probs=True)" in inspect.getsource(
+        MegatronNativeEngine._pp_compute_log_probs
+    )
+    assert '"log_prob_max_tokens_per_gpu"' in inspect.getsource(
+        MegatronNativeEngine.initialize
+    )
+
+
+def test_the_engine_can_empty_the_cache_after_the_log_probs_and_before_the_optimizer_step():
+    """What a sleeping colocated rollout wakes into is what the passes leave cached; the
+    optimizer's first step must not place its states in the update's cached segments."""
+    from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+
+    assert '"empty_cache_between_passes"' in inspect.getsource(
+        MegatronNativeEngine.initialize
+    )
+    log_probs = inspect.getsource(MegatronNativeEngine._pp_compute_log_probs)
+    update = inspect.getsource(MegatronNativeEngine._pp_update_policy)
+    assert (
+        "_empty_cache_between_passes" in log_probs
+        and "torch.cuda.empty_cache()" in log_probs
+    )
+    assert "_empty_cache_between_passes" in update
+    assert update.index("torch.cuda.empty_cache()") < update.index(
+        "self.optimizer.step()"
+    )
+
+
+@pytest.mark.parametrize("training,taken", [(False, True), (True, False)])
+def test_the_wrapped_model_in_eval_mode_runs_the_log_prob_attention(
+    monkeypatch, stable_topk, training, taken
+):
+    """The engine's log-prob pass puts the model in eval mode; an update keeps it in train mode."""
+    from atomrl.models.deepseek_v41 import ops
+    from tests.unit.models.deepseek_v41.test_ops import _csr_kernel
+
+    calls = []
+    monkeypatch.setattr(ops, "LOGPROB_ATTENTION", "atom")
+    monkeypatch.setattr(
+        ops, "_atom_sparse_attention_kernel", lambda: _csr_kernel(calls)
+    )
+    m, seqs = _wrapped_whole_model(), _three_sequences()
+    m.train(training)
+    with torch.no_grad():
+        got = m(input_ids=_packed(seqs)[0], packed_seq_params=_packed(seqs)[1])
+    assert bool(calls) is taken
+    if taken:
+        monkeypatch.setattr(ops, "LOGPROB_ATTENTION", "reference")
+        with torch.no_grad():
+            want = m(input_ids=_packed(seqs)[0], packed_seq_params=_packed(seqs)[1])
+        torch.testing.assert_close(got, want, rtol=5e-2, atol=5e-2)
+
+
+def test_expert_replicas_need_lora_and_take_this_stages_layers(tmp_path):
+    import json
+    import types
+
+    counts = {str(layer): [100] + [1] * 15 for layer in range(6)}
+    path = tmp_path / "counts.json"
+    path.write_text(json.dumps(counts))
+    tfcfg = types.SimpleNamespace(expert_model_parallel_size=4)
+    spec = {"slots": 1, "counts": str(path)}
+
+    assert dsv41.expert_replica_plans(None, tfcfg, 0, 6, lora=True) == {}
+    with pytest.raises(ValueError, match="needs dsv41_lora"):
+        dsv41.expert_replica_plans(spec, tfcfg, 0, 6, lora=False)
+    with pytest.raises(ValueError, match="trains the experts"):
+        dsv41.expert_replica_plans(spec, tfcfg, 0, 6, lora=True, routed_lora=True)
+    plans = dsv41.expert_replica_plans(spec, tfcfg, 2, 5, lora=True)
+    assert sorted(plans) == [2, 3, 4]
+    assert all(len(h) == 1 for h in plans[2].hosted)

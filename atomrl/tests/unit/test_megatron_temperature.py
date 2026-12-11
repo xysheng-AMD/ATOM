@@ -201,3 +201,32 @@ def test_pp_update_policy_scores_at_the_sampling_temperature(sc, monkeypatch) ->
     w = _model()
     metrics = _pp_engine(w, monkeypatch)._pp_update_policy(_batch(w, sc))
     _assert_scored_at_t(metrics, sc)
+
+
+def test_pp_update_policy_takes_the_logits_of_an_output_head(monkeypatch) -> None:
+    """A family whose last stage returns its final hidden states (DeepSeek-V4.1) hands the
+    update ``HeadLogits`` in place of the logits, through every line of its loss."""
+    g = torch.Generator().manual_seed(2)
+    d = 5
+    embed = torch.nn.Parameter(torch.randn(V, d, generator=g))
+    head = torch.nn.Parameter(torch.randn(V, d, generator=g))
+    e = _pp_engine(None, monkeypatch)
+    e._spec = SimpleNamespace(
+        caps=None, sequence_alignment=None, output_head=lambda engine: head
+    )
+    e.engine_config = {}
+
+    def forward(model, mb):
+        layouts, off = [], 0
+        for ids in mb["ids_list"]:
+            n = ids.numel()
+            layouts.append({"length": n, "local_start": off, "local_end": off + n})
+            off += n
+        return embed[torch.cat(mb["ids_list"])], layouts
+
+    e._pp_forward_model = forward
+    with torch.no_grad():
+        logits = embed @ head.t()
+
+    _assert_scored_at_t(e._pp_update_policy(_batch(logits, sc=False)), sc=False)
+    assert embed.grad is not None and head.grad is not None

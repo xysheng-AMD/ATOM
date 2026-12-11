@@ -115,6 +115,27 @@ def _whole_tensors(params):
         yield name, param.full_tensor() if isinstance(param, DTensor) else param
 
 
+def first_rank_per_host(hosts: list[str]) -> set[int]:
+    """The lowest rank on each host, given every rank's host name in rank order."""
+    first: dict[str, int] = {}
+    for rank, host in enumerate(hosts):
+        first.setdefault(host, rank)
+    return set(first.values())
+
+
+def _sync_keeps_fp32(engine) -> bool:
+    """Whether weight sync sends FP32 tensors as FP32 rather than BF16.
+
+    The cast suits an FSDP2 actor, whose FP32 tensors are master weights the
+    rollout holds in BF16. An engine whose FP32 tensors are FP32 on purpose
+    keeps them: BF16 rounds DSv4's expert bias (~9.0, experts 0.03 apart) to
+    one value and halves its hyper-connection weights' precision.
+    """
+    return os.environ.get("ATOMRL_SYNC_FP32") == "1" or bool(
+        getattr(engine, "exports_fp32_on_purpose", False)
+    )
+
+
 class AtomActorWorker(BaseWorker):
     """Trainable policy worker using the Engine abstraction layer.
 
@@ -497,6 +518,9 @@ class AtomActorWorker(BaseWorker):
                 "log_probs_chunk_size": meg_cfg.get("log_probs_chunk_size", 0),
                 "enable_dynamic_batch": meg_cfg.get("enable_dynamic_batch", False),
                 "max_tokens_per_gpu": meg_cfg.get("max_tokens_per_gpu", 0),
+                "log_prob_max_tokens_per_gpu": meg_cfg.get(
+                    "log_prob_max_tokens_per_gpu", 0
+                ),
                 "v4_indexer_block_n": meg_cfg.get("v4_indexer_block_n"),
                 "v4_indexer_num_stages": meg_cfg.get("v4_indexer_num_stages"),
                 "num_layers_in_first_pipeline_stage": meg_cfg.get(
@@ -509,6 +533,32 @@ class AtomActorWorker(BaseWorker):
                 # dist-checkpoint rather than HF safetensors.
                 "dist_checkpoint_path": meg_cfg.get("dist_checkpoint_path", None),
                 "deterministic_mode": meg_cfg.get("deterministic_mode", None),
+                "dsv41_quant_points": meg_cfg.get("dsv41_quant_points"),
+                "dsv41_lora": meg_cfg.get("dsv41_lora"),
+                "dsv41_deterministic_kv_grad": bool(
+                    meg_cfg.get("dsv41_deterministic_kv_grad", False)
+                ),
+                "dsv41_stable_topk": bool(meg_cfg.get("dsv41_stable_topk", True)),
+                "dsv41_recompute_parts": bool(
+                    meg_cfg.get("dsv41_recompute_parts", True)
+                ),
+                "dsv41_logprob_attention": str(
+                    meg_cfg.get("dsv41_logprob_attention") or "reference"
+                ),
+                "dsv41_logprob_mhc": str(
+                    meg_cfg.get("dsv41_logprob_mhc") or "reference"
+                ),
+                "dsv41_compile_hc": bool(meg_cfg.get("dsv41_compile_hc", False)),
+                "dsv41_bf16_gemm": bool(meg_cfg.get("dsv41_bf16_gemm", False)),
+                "dsv41_sparse_attention_kernel": bool(
+                    meg_cfg.get("dsv41_sparse_attention_kernel", False)
+                ),
+                "dsv41_mhc_kernel": bool(meg_cfg.get("dsv41_mhc_kernel", False)),
+                "dsv41_expert_replicas": meg_cfg.get("dsv41_expert_replicas"),
+                "empty_cache_between_passes": bool(
+                    meg_cfg.get("empty_cache_between_passes", False)
+                ),
+                "microbatches_per_schedule": meg_cfg.get("microbatches_per_schedule"),
                 "build_optimizer": meg_cfg.get("build_optimizer", True),
                 # Adam step for the offloaded fraction runs on the CPU; see
                 # optimizer_cpu_offload above.
@@ -853,6 +903,13 @@ class AtomActorWorker(BaseWorker):
         return {
             "reserved_before_bytes": before,
             "reserved_after_bytes": float(torch.cuda.memory_reserved()),
+        }
+
+    def release_grad_buffers(self) -> dict[str, float]:
+        """Free the engine's gradient buffers until its next update, if it can."""
+        release = getattr(self._engine, "release_grad_buffers", None)
+        return {
+            "grad_buffer_bytes_freed": float(release()) if callable(release) else 0.0
         }
 
     def get_memory_stats(self) -> dict[str, float]:
@@ -1230,7 +1287,7 @@ class AtomActorWorker(BaseWorker):
         if group is None:
             raise RuntimeError("RDMA weight group is not initialized")
 
-        if os.environ.get("ATOMRL_SYNC_FP32") != "1":
+        if not _sync_keeps_fp32(self._engine):
             # The same FP32 -> BF16 cast as update_weights_ipc_send.
             params = (
                 (name, t.to(torch.bfloat16) if t.dtype == torch.float32 else t)
@@ -1296,6 +1353,7 @@ class AtomActorWorker(BaseWorker):
         sync_dir: str,
         max_shard_bytes: int = 4 * 1024 * 1024 * 1024,
         include_names: list[str] | None = None,
+        per_host: bool = False,
     ) -> dict[str, Any]:
         """Collectively export HF weights without returning them through Ray.
 
@@ -1304,6 +1362,10 @@ class AtomActorWorker(BaseWorker):
         to the shared filesystem; other ranks discard each gathered tensor.
         ``include_names`` limits files written by rank 0 while preserving all
         collective generator calls on every rank.
+
+        ``per_host``: ``sync_dir`` is host-local (``/dev/shm``), so the lowest
+        rank on every host writes that host's copy, for the rollout replicas
+        colocated there. Every rank sees every tensor anyway.
         """
         if self._engine is None:
             raise RuntimeError("init_model() must be called before exporting weights.")
@@ -1313,7 +1375,9 @@ class AtomActorWorker(BaseWorker):
         from safetensors.torch import save_file
 
         output_dir = Path(sync_dir)
-        is_writer = self.rank == 0
+        is_writer = (
+            self.rank in self._first_rank_per_host() if per_host else self.rank == 0
+        )
         if is_writer:
             output_dir.mkdir(parents=True, exist_ok=True)
             for old in output_dir.glob("model-*.safetensors"):
@@ -1381,6 +1445,18 @@ class AtomActorWorker(BaseWorker):
             "num_shards": len(temp_paths),
             "weight_url": weight_url,
         }
+
+    def _first_rank_per_host(self) -> set[int]:
+        cached = getattr(self, "_host_writers", None)
+        if cached is None:
+            import socket
+
+            import torch.distributed as dist
+
+            hosts: list[str | None] = [None] * dist.get_world_size()
+            dist.all_gather_object(hosts, socket.gethostname())
+            cached = self._host_writers = first_rank_per_host(hosts)
+        return cached
 
     def _ensure_weight_http_server(self, output_dir: Path) -> str:
         """Expose exported shards to rollout nodes without assuming shared storage."""
@@ -1677,7 +1753,7 @@ class AtomActorWorker(BaseWorker):
             f"ipc:///tmp/lumen-colocate-zmq-{job_id}"
             f"-replica-{replica_rank}-rank-{local_rank}.sock"
         )
-        keep_fp32 = os.environ.get("ATOMRL_SYNC_FP32") == "1"
+        keep_fp32 = _sync_keeps_fp32(self._engine)
 
         gb = 1024.0**3
         alloc0 = 0.0
@@ -1713,7 +1789,22 @@ class AtomActorWorker(BaseWorker):
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
-        params, _ = self._engine.get_per_tensor_param(stack_experts=stack_experts)
+        expert_tp_slice = None
+        if (
+            not is_atom
+            and rollout_tp > 1
+            and get_nested_config(
+                self.config,
+                "weight_sync",
+                "expert_tp_slice",
+                default=False,
+            )
+        ):
+            expert_tp_slice = (local_rank, rollout_tp)
+        params, _ = self._engine.get_per_tensor_param(
+            stack_experts=stack_experts,
+            expert_tp_slice=expert_tp_slice,
+        )
         gather_s = 0.0
 
         def _gen():
