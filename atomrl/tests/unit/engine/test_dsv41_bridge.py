@@ -506,9 +506,7 @@ def _routed_lora_module(ep_rank, seed):
     return module, ad
 
 
-def test_a_sync_sends_every_routed_experts_adapters_but_a_checkpoint_does_not_yet(
-    monkeypatch,
-):
+def test_a_sync_sends_every_routed_experts_adapters(monkeypatch):
     from types import SimpleNamespace
 
     from megatron.core import parallel_state as mpu
@@ -529,11 +527,6 @@ def test_a_sync_sends_every_routed_experts_adapters_but_a_checkpoint_does_not_ye
         ),
     ]
     assert all(torch.equal(sent[name], t) for name, t in ad.factors())
-    model = dsv41.megatron_model_class()(SimpleNamespace(), module.stage)
-    with pytest.raises(NotImplementedError, match="checkpoint of LoRA on ffn.experts"):
-        model.sharded_state_dict()
-    with pytest.raises(NotImplementedError, match="checkpoint of LoRA on ffn.experts"):
-        model.load_state_dict({})
 
 
 def test_the_ep_ranks_routed_expert_adapters_go_round_in_one_buffer(monkeypatch):
@@ -564,6 +557,143 @@ def test_the_ep_ranks_routed_expert_adapters_go_round_in_one_buffer(monkeypatch)
     assert calls == [buffer.numel()] and list(got) == list(want)
     assert all(torch.equal(got[n], want[n]) for n in want)
     assert {tuple(t.shape) for t in got.values()} == {(16, 4), (4, 8)}
+
+
+def test_a_checkpoint_takes_the_routed_experts_adapters_as_the_ep_ranks_shard(
+    monkeypatch,
+):
+    """EP rank 1 of 2 holds experts 3-5 of 6: their own factors go in as that shard of every
+    expert's, a replica per expert-data-parallel rank; the layer's shared factors as any other
+    adapter. Loading puts each back, and adapters that start at another expert are refused.
+    """
+    from types import SimpleNamespace
+
+    from megatron.core import parallel_state as mpu
+    from megatron.core.dist_checkpointing import ShardedTensor
+    from megatron.core.transformer import utils as megatron_utils
+
+    monkeypatch.setattr(
+        megatron_utils,
+        "make_sharded_tensors_for_checkpoint",
+        lambda sd, prefix, sharded_offsets=(): {prefix + k: v for k, v in sd.items()},
+    )
+    ranks = {
+        "get_expert_model_parallel_world_size": 2,
+        "get_expert_model_parallel_rank": 1,
+        "get_expert_tensor_parallel_rank": 0,
+        "get_expert_data_parallel_rank": 3,
+    }
+    for name, value in ranks.items():
+        monkeypatch.setattr(mpu, name, lambda value=value: value)
+    cls = dsv41.megatron_model_class()
+    module, ad = _routed_lora_module(ep_rank=1, seed=0)
+
+    state = cls(SimpleNamespace(), module.stage).sharded_state_dict()
+
+    p = "stage.ffn.layer.experts.lora"
+    experts = {k: v for k, v in state.items() if isinstance(v, ShardedTensor)}
+    assert sorted(experts) == [f"{p}.fc1_lora_b", f"{p}.fc2_lora_a"]
+    assert sorted(set(state) - set(experts)) == [f"{p}.fc1_lora_a", f"{p}.fc2_lora_b"]
+    for key, t in experts.items():
+        assert t.key == key and t.data is getattr(ad, key.rsplit(".", 1)[1])
+        assert t.global_shape == (6, *t.data.shape[1:])
+        assert t.global_offset == (3, 0, 0) and t.replica_id == (0, 0, 3)
+
+    restored_module, restored = _routed_lora_module(ep_rank=1, seed=1)
+    cls(SimpleNamespace(), restored_module.stage).load_state_dict(
+        {k: getattr(v, "data", v).detach().clone() for k, v in state.items()}
+    )
+    for name in ("fc1_lora_a", "fc2_lora_b", "fc1_lora_b", "fc2_lora_a"):
+        assert torch.equal(getattr(restored, name), getattr(ad, name)), name
+    monkeypatch.setattr(mpu, "get_expert_model_parallel_rank", lambda: 0)
+    with pytest.raises(ValueError, match="start at expert 3"):
+        cls(SimpleNamespace(), module.stage).sharded_state_dict()
+
+
+def _routed_lora_at(ep_rank, n_local):
+    """A stage with routed-expert LoRA on `n_local` experts of EP rank `ep_rank`: the layer's
+    shared factors alike on every rank, each expert's own drawn from its model number.
+    """
+    from types import SimpleNamespace
+
+    from tests.unit.models.deepseek_v41.test_lora import ROUTED, _stage
+
+    stage = _stage(n_local=n_local, ep_rank=ep_rank)
+    stage.lora_spec = ROUTED
+    stage.pre_process = stage.post_process = True
+    ad = stage.ffn.layer.experts.lora
+    with torch.no_grad():
+        g = torch.Generator().manual_seed(0)
+        for p in (ad.fc1_lora_a, ad.fc2_lora_b):
+            p.copy_(torch.randn(p.shape, generator=g, dtype=p.dtype))
+        for k in range(n_local):
+            g = torch.Generator().manual_seed(100 + ad.offset + k)
+            for p in (ad.fc1_lora_b, ad.fc2_lora_a):
+                p[k].copy_(torch.randn(p.shape[1:], generator=g, dtype=p.dtype))
+    return dsv41.megatron_model_class()(SimpleNamespace(), stage)
+
+
+def _gloo_rank(rank, world, port, ep):
+    """A CPU rank of a gloo group with Megatron's parallel state at expert parallelism `ep`.
+    Megatron's dist-checkpointing syncs and reduces on the current CUDA device, which a CPU
+    rank has not got."""
+    import os
+
+    from megatron.core import parallel_state as mpu
+
+    torch.cuda.synchronize = lambda *a, **k: None
+    torch.cuda.current_device = lambda: "cpu"
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.distributed.init_process_group("gloo", rank=rank, world_size=world)
+    mpu.initialize_model_parallel(expert_model_parallel_size=ep)
+
+
+def _save_at_ep2(rank, port, path):
+    import megatron.core.dist_checkpointing as dc
+
+    _gloo_rank(rank, 2, port, ep=2)
+    dc.save(_routed_lora_at(rank, n_local=3).sharded_state_dict(), path)
+
+
+def _load_at_ep1(rank, port, path, out):
+    import megatron.core.dist_checkpointing as dc
+
+    _gloo_rank(rank, 1, port, ep=1)
+    model = _routed_lora_at(0, n_local=6)
+    with torch.no_grad():
+        for p in model._adapters().values():
+            p.zero_()
+    model.load_state_dict(dc.load(model.sharded_state_dict(), path))
+    torch.save({n: t.detach() for n, t in model._adapters().items()}, out)
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_a_checkpoint_of_the_routed_experts_adapters_saved_at_ep2_loads_at_ep1(
+    tmp_path,
+):
+    """Megatron's dist-checkpointing on two CPU ranks (gloo) saves each EP rank's half of the
+    experts' adapters, and one rank loads all six experts' from it: bit for bit the adapters a
+    rank holding all six has, the layer's shared factors among them."""
+    pytest.importorskip("megatron.core.dist_checkpointing")
+    import torch.multiprocessing as mp
+
+    (tmp_path / "ckpt").mkdir()
+    path, out = str(tmp_path / "ckpt"), str(tmp_path / "loaded.pt")
+    mp.spawn(_save_at_ep2, args=(_free_port(), path), nprocs=2)
+    mp.spawn(_load_at_ep1, args=(_free_port(), path, out), nprocs=1)
+
+    loaded = torch.load(out)
+    want = _routed_lora_at(0, n_local=6)._adapters()
+    assert list(loaded) == list(want) and len(loaded) == 4
+    for name, t in want.items():
+        assert torch.equal(loaded[name], t), name
 
 
 def test_the_spec_is_registered_from_the_bridge():

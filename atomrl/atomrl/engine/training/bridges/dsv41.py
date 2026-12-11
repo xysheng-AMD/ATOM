@@ -225,21 +225,27 @@ def megatron_model_class() -> type:
         def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
             """With LoRA, the adapters alone, replicated over data parallelism: the base is the
             release, loaded again at start, and with the routed experts it is ~1.1 TB in BF16.
+            The routed experts' own factors are this EP rank's shard of every expert's
+            (`_routed_expert_shards`).
             """
             if getattr(self.stage, "lora_spec", None) is None:
                 return super().sharded_state_dict(prefix, sharded_offsets, metadata)
-            _no_routed_adapters(self.stage, "a checkpoint")
             from megatron.core.transformer import utils
 
-            return utils.make_sharded_tensors_for_checkpoint(
-                self._adapters(), prefix, sharded_offsets=sharded_offsets
-            )
+            adapters = self._adapters()
+            experts = _routed_expert_shards(self, adapters, prefix, sharded_offsets)
+            dense = {n: t for n, t in adapters.items() if prefix + n not in experts}
+            return {
+                **utils.make_sharded_tensors_for_checkpoint(
+                    dense, prefix, sharded_offsets=sharded_offsets
+                ),
+                **experts,
+            }
 
         def load_state_dict(self, state_dict, strict=True):
             """With LoRA, a state is the adapters (see `sharded_state_dict`); the base stays."""
             if getattr(self.stage, "lora_spec", None) is None:
                 return super().load_state_dict(state_dict, strict)
-            _no_routed_adapters(self.stage, "a checkpoint")
             own, given = set(self._adapters()), set(state_dict)
             if strict and own != given:
                 raise RuntimeError(
@@ -250,17 +256,54 @@ def megatron_model_class() -> type:
     return DSV41MegatronModel
 
 
-def _no_routed_adapters(stage, what: str) -> None:
-    """Routed-expert adapters train and go out in a weight sync, but a checkpoint does not take
-    them yet: each EP rank holds only its own experts' adapters.
+def _routed_expert_shards(model, adapters: dict, prefix: str, sharded_offsets) -> dict:
+    """The routed experts' own LoRA factors (of `adapters`, the model's adapter tensors) as
+    ShardedTensors: each stacks an EP rank's experts on axis 0, so it is that rank's shard of the
+    stack of every expert's, from its first expert on (``RoutedExpertLoRA.offset``), and each copy
+    over expert data parallelism a replica -- the sharding Megatron gives the experts' weights. A
+    checkpoint then holds every expert's whatever the EP size, and loads at another.
     """
-    from atomrl.models.deepseek_v41.lora import ROUTED_EXPERTS
+    from megatron.core import parallel_state as mpu
+    from megatron.core.dist_checkpointing import ShardedTensor
 
-    spec = getattr(stage, "lora_spec", None)
-    if spec is not None and ROUTED_EXPERTS in spec.targets:
-        raise NotImplementedError(
-            f"{what} of LoRA on {ROUTED_EXPERTS} is not supported yet"
+    from atomrl.models.deepseek_v41.lora import RoutedExpertLoRA
+
+    owner = {
+        id(p): m
+        for m in model.modules()
+        if isinstance(m, RoutedExpertLoRA)
+        for p in (m.fc1_lora_b, m.fc2_lora_a)
+    }
+    if not owner:
+        return {}
+    ep = mpu.get_expert_model_parallel_world_size()
+    ep_rank = mpu.get_expert_model_parallel_rank()
+    replica = (
+        0,
+        mpu.get_expert_tensor_parallel_rank(),
+        mpu.get_expert_data_parallel_rank(),
+    )
+    axis = len(sharded_offsets)
+    out = {}
+    for name, t in adapters.items():
+        m = owner.get(id(t))
+        if m is None:
+            continue
+        n_local = t.shape[0]
+        if m.offset != ep_rank * n_local:
+            raise ValueError(
+                f"{m.prefix}: the adapters start at expert {m.offset}, EP rank {ep_rank}'s "
+                f"experts at {ep_rank * n_local}"
+            )
+        out[prefix + name] = ShardedTensor.from_rank_offsets(
+            prefix + name,
+            t,
+            *sharded_offsets,
+            (axis, ep_rank, ep),
+            replica_id=replica,
+            prepend_axis_num=axis,
         )
+    return out
 
 
 def quant_points(ec: dict):
