@@ -2203,13 +2203,16 @@ class MegatronNativeEngine(MegatronBaseEngine):
         )
         target = int(cnt.item())
         while len(mbs) < target:
-            mbs.append(
-                {
-                    "rows": [],
-                    "ids_list": [torch.zeros(2, dtype=torch.long, device="cuda")],
-                }
-            )
+            mbs.append(self._dummy_microbatch())
         return mbs
+
+    @staticmethod
+    def _dummy_microbatch() -> dict:
+        """A microbatch of no row: two filler tokens, whose loss and gradient are zero."""
+        return {
+            "rows": [],
+            "ids_list": [torch.zeros(2, dtype=torch.long, device="cuda")],
+        }
 
     def _dsv4_check_topology(self) -> None:
         """Refuse the topologies DSv4 is known or suspected to get wrong.
@@ -2488,16 +2491,17 @@ class MegatronNativeEngine(MegatronBaseEngine):
         mbs = self._build_microbatches(seqs, rows)
         # MoE: lockstep the microbatch count across the EP group (all-to-all).
         mbs = self._pad_mbs_for_ep(mbs)
+        # A rank with no row to train -- every rank, when skip_zero_advantage leaves the whole
+        # batch out -- runs one microbatch of no row, so the gradient reduce and the optimizer
+        # step (its moments, weight decay, step count and schedule) go as without the skip.
+        if not mbs:
+            mbs = [self._dummy_microbatch()]
         num_mb = len(mbs)
 
         self.module.train()
         self._zero_grad_buffer()
         self.optimizer.zero_grad()
         _mem_diag_begin("update", mbs)
-
-        if num_mb == 0:
-            # keep the pipeline in lockstep even with no data (rare); no step.
-            return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
 
         per_schedule = int(
             (getattr(self, "engine_config", None) or {}).get(

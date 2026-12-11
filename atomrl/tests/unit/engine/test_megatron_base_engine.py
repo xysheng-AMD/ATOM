@@ -1821,3 +1821,146 @@ def test_the_update_never_reads_pi_old_of_the_rows_it_leaves_out() -> None:
         assert (grad is None and filler_grads[row] is None) or torch.equal(
             filler_grads[row], grad
         )
+
+
+class _AdamWStep:
+    """The Megatron optimizer `_pp_update_policy` steps, as torch's AdamW."""
+
+    def __init__(self, param):
+        self.param = param
+        self.adam = torch.optim.AdamW([param], lr=0.01, weight_decay=0.1)
+        self.param_groups = self.adam.param_groups
+
+    def zero_grad(self):
+        self.adam.zero_grad(set_to_none=False)
+
+    def step(self):
+        norm = self.param.grad.norm()
+        self.adam.step()
+        return True, norm, None
+
+
+class _Scheduler:
+    def __init__(self):
+        self.steps = 0
+
+    def step(self, increment):
+        self.steps += increment
+
+
+def _zero_advantage_update(monkeypatch, skip, pad_to):
+    """One `_pp_update_policy` of three rows, none with advantage, after an AdamW step that left
+    momentum. With `skip` the rows leave the update, and the EP lockstep pads the rank to
+    `pad_to` microbatches of no row (0: no peer has any). Returns the parameter, its optimizer
+    state, the scheduler's steps and the metrics."""
+    w = torch.nn.Parameter(
+        torch.tensor([[0.1, -0.2], [0.3, 0.0], [-0.4, 0.2]], dtype=torch.float64)
+    )
+    optimizer = _AdamWStep(w)
+    w.grad = torch.full_like(w, 0.5)
+    optimizer.adam.step()
+
+    def forward_backward(
+        *, forward_step_func, data_iterator, model, num_microbatches, **_
+    ):
+        out = []
+        for _ in range(num_microbatches):
+            output, loss_func = forward_step_func(data_iterator, model)
+            scaled, metrics = loss_func(output)
+            (scaled / num_microbatches).backward()
+            out.append(metrics)
+        return out
+
+    pipeline_parallel = ModuleType("megatron.core.pipeline_parallel")
+    pipeline_parallel.get_forward_backward_func = lambda: forward_backward
+    megatron, megatron_core = ModuleType("megatron"), ModuleType("megatron.core")
+    megatron.core, megatron_core.pipeline_parallel = megatron_core, pipeline_parallel
+    monkeypatch.setitem(sys.modules, "megatron", megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
+    monkeypatch.setitem(
+        sys.modules, "megatron.core.pipeline_parallel", pipeline_parallel
+    )
+
+    engine = object.__new__(MegatronNativeEngine)
+    engine.engine_config = {}
+    engine._tfcfg = SimpleNamespace(finalize_model_grads_func=None)
+    engine._pp, engine._cp, engine._ep = 1, 1, 1
+    engine._is_moe, engine._is_last_stage = False, True
+    engine._r3_enabled, engine._r3_store = False, None
+    engine.module = torch.nn.Module()
+    engine.module.w = w
+    engine._ddp = SimpleNamespace(zero_grad_buffer=lambda: None)
+    engine.optimizer, engine.lr_scheduler = optimizer, _Scheduler()
+    engine._pp_setup_config = lambda: None
+    engine.get_data_parallel_size = lambda: 1
+    engine._collect_rows = lambda seqs, am: [(i, 0, 3) for i in range(3)]
+    engine._build_microbatches = lambda seqs, rows: [
+        {"rows": [r], "ids_list": [seqs[r[0]]]} for r in rows
+    ]
+    engine._dummy_microbatch = lambda: {
+        "rows": [],
+        "ids_list": [torch.zeros(2, dtype=torch.long)],
+    }
+    engine._pad_mbs_for_ep = lambda mbs: mbs + [
+        engine._dummy_microbatch() for _ in range(pad_to - len(mbs))
+    ]
+    engine._pp_forward_model = lambda model, mb: (
+        w * 1.0,
+        [r[0] for r in mb["rows"]],
+    )
+    engine._cp_row_logprob_entropy = lambda logits, ids, row, **_: (
+        w[row] - 1.0,
+        None,
+    )
+    batch = DataProto(
+        tensors={
+            "input_ids": torch.ones(3, 3, dtype=torch.long),
+            "attention_mask": torch.ones(3, 3, dtype=torch.long),
+            "old_log_probs": torch.full((3, 2), -1.0, dtype=torch.float64),
+            "advantages": torch.zeros(3),
+            "response_mask": torch.tensor([[0, 1, 1]] * 3),
+        },
+        meta={
+            "algorithm": "grpo",
+            "dp_size": 1,
+            "algo_config": {
+                "loss_agg_mode": "token-mean",
+                "skip_zero_advantage": skip,
+                "grpo": {"clip_ratio": 0.2},
+            },
+        },
+    )
+
+    metrics = engine._pp_update_policy(batch)
+
+    return (
+        w.detach().clone(),
+        optimizer.adam.state[w],
+        engine.lr_scheduler.steps,
+        metrics,
+    )
+
+
+@pytest.mark.parametrize("pad_to", [0, 3])
+def test_a_rank_without_rows_to_train_steps_the_optimizer_as_without_the_skip(
+    monkeypatch, pad_to
+) -> None:
+    """A batch whose rows all lack advantage has a zero gradient, and still an optimizer step:
+    AdamW moves the parameter by its momentum and weight decay, counts the step, and the
+    schedule steps. Left out under skip_zero_advantage, the rows give way to microbatches of no
+    row -- one when the whole batch is out (0), the EP lockstep's when peers have rows (3) --
+    and the parameter, both moments and the step count come out bit for bit as without the
+    skip."""
+    w_full, state_full, steps_full, metrics_full = _zero_advantage_update(
+        monkeypatch, skip=False, pad_to=pad_to
+    )
+    w_skip, state_skip, steps_skip, metrics_skip = _zero_advantage_update(
+        monkeypatch, skip=True, pad_to=pad_to
+    )
+
+    assert metrics_skip["zero_adv/skipped_rows"] == 3.0
+    assert metrics_skip["grad_norm"] == metrics_full["grad_norm"] == 0.0
+    assert torch.equal(w_skip, w_full)
+    for key in ("exp_avg", "exp_avg_sq", "step"):
+        assert torch.equal(state_skip[key], state_full[key]), key
+    assert int(state_skip["step"]) == 2 and steps_skip == steps_full == 1
