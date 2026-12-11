@@ -36,6 +36,7 @@ from atomrl.engine.training.megatron_base_engine import (
     moe_dispatcher_kwargs,
 )
 from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+from atomrl.engine.training.model_registry import ModelCaps
 from atomrl.insight.api import markers
 from atomrl.insight.api.stages import STAGE_OLD_LOG_PROB, STAGE_REF
 from atomrl.trainer.rl_trainer import RLTrainer
@@ -1620,6 +1621,159 @@ def test_skipping_rows_without_advantage_is_refused_where_the_router_counts_ever
         else:
             with pytest.raises(ValueError, match=refused):
                 engine._update_plan(batch)
+
+
+def test_skipping_rows_without_advantage_is_allowed_under_routing_replay() -> None:
+    """moe.r3 takes each row's routes by its batch row index, so it leaves the same rows out."""
+    engine = object.__new__(MegatronNativeEngine)
+    engine._cp, engine._r3_enabled = 1, True
+    plan = engine._update_plan(_zero_advantage_batch("dapo", "token-mean", skip=True))
+    assert [r[0] for r in plan.skipped] == [1, 3, 4]
+    assert [r[0] for r in plan.rows] == [0, 2, 5]
+
+
+class _ReplayedRouter(torch.nn.Module):
+    def __init__(self, layer_number, router_replay):
+        super().__init__()
+        self.layer_number = layer_number
+        self.router_replay = router_replay.RouterReplay()
+
+
+class _ReplayedMoE(torch.nn.Module):
+    """Token by token: an embedding as wide as the vocabulary, then on each layer a mix of the
+    experts the token's router replays (elementwise scales, weighted by the router's scores of
+    them). With no matmul a token's logits do not depend on what else its microbatch packs.
+    """
+
+    num_experts, topk, layers = 8, 2, 2
+
+    def __init__(self, router_replay, vocab=50):
+        super().__init__()
+        g = torch.Generator().manual_seed(3)
+        self.embed = torch.randn(vocab, vocab, generator=g, dtype=torch.float64)
+        self.scales = torch.randn(
+            self.layers, self.num_experts, vocab, generator=g, dtype=torch.float64
+        )
+        self.routers = torch.nn.ModuleList(
+            _ReplayedRouter(layer + 1, router_replay) for layer in range(self.layers)
+        )
+
+    def forward(self, input_ids, routes=None, **_):
+        h = self.embed[input_ids[0]]
+        for layer, router in enumerate(self.routers):
+            if routes is None:
+                scores, experts = router.router_replay.get_replay_topk(
+                    h[:, : self.num_experts], self.topk
+                )
+            else:
+                experts = routes[0, :, layer]
+                scores = h[:, : self.num_experts].gather(1, experts)
+            weights = scores.softmax(-1).unsqueeze(-1)
+            h = h + (weights * self.scales[layer][experts]).sum(1) * h
+        return h.unsqueeze(0)
+
+
+@pytest.mark.parametrize(
+    ("dynamic_batch", "caps"),
+    [
+        (False, None),
+        (True, None),
+        (  # DSv4.1's: routes passed to the forward, bins padded to their longest row
+            True,
+            ModelCaps(
+                packed_stream_is_single_sequence=True,
+                replays_routes_in_forward=True,
+                pads_packed_sequences=True,
+            ),
+        ),
+    ],
+)
+def test_under_routing_replay_a_kept_row_has_the_same_log_probs_bit_for_bit(
+    monkeypatch, dynamic_batch, caps
+) -> None:
+    """Leaving the rows without advantage out under moe.r3 changes which rows each microbatch
+    packs, and where; a kept row still replays its own routes, so its log-probs through
+    `_pp_forward_model` are bit for bit the whole batch's. Routes taken by a row's place in the
+    microbatches would replay another row's and fail here, as replaying shifted routes does.
+    """
+    router_replay = pytest.importorskip("megatron.core.transformer.moe.router_replay")
+    pytest.importorskip("megatron.core.packed_seq_params")
+    from atomrl.engine.training.megatron_r3_replay import (
+        clear_replay,
+        clear_stale_instances,
+        routes_from_batch,
+    )
+    from megatron.core import parallel_state
+
+    monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
+    to = torch.Tensor.to
+    # `_build_microbatches` moves each row's ids to "cuda".
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda self, *a, **k: self if a == ("cuda",) and not k else to(self, *a, **k),
+    )
+    clear_stale_instances()
+    model = _ReplayedMoE(router_replay)
+
+    def log_probs(skip, shift=0):
+        batch = _zero_advantage_batch("dapo", "token-mean", skip=skip)
+        rows, width = batch.tensors["input_ids"].shape
+        g = torch.Generator().manual_seed(11)
+        picks = [
+            torch.randperm(model.num_experts, generator=g)[: model.topk]
+            for _ in range(rows * (width - 1) * model.layers)
+        ]
+        routes = torch.stack(picks).view(rows, width - 1, model.layers, model.topk)
+        batch.tensors["rollout_routed_experts"] = routes.roll(shift, dims=0)
+        engine = object.__new__(MegatronNativeEngine)
+        engine._cp = engine._tp = 1
+        engine._sp = False
+        engine._spec = caps and SimpleNamespace(
+            caps=caps, sequence_alignment=None, output_head=None
+        )
+        engine._tfcfg = SimpleNamespace(fp8=None)
+        engine._dynamic_batch, engine._max_tokens_per_gpu = dynamic_batch, 20
+        engine._logprob_chunk_size = 0
+        engine._vocab_size = None  # set by initialize()
+        engine._r3_enabled, engine._r3_append, engine._r3_layer_indices = (
+            True,
+            True,
+            None,
+        )
+        engine._num_experts, engine.module = model.num_experts, model
+        plan = engine._update_plan(batch)
+        engine._r3_batch_routes = routes_from_batch(batch)
+        clear_replay()
+        mbs = engine._build_microbatches(plan.seqs, plan.rows)
+        out = {}
+        for mb in mbs:
+            output, layouts = engine._pp_forward_model(model, mb)
+            logits = engine._packed_logits(output, plan.temperature)
+            for k, row in enumerate(mb["rows"]):
+                out[row[0]] = engine._cp_row_logprob_entropy(
+                    logits,
+                    mb["ids_list"][k],
+                    layouts[k],
+                    training=True,
+                    want_entropy=False,
+                )[0]
+        clear_replay()
+        return plan, [[r[0] for r in mb["rows"]] for mb in mbs], out
+
+    try:
+        full_plan, full_bins, full = log_probs(skip=False)
+        plan, bins, kept = log_probs(skip=True)
+        _, _, shifted = log_probs(skip=False, shift=1)
+    finally:
+        clear_stale_instances()
+
+    assert not full_plan.skipped and [r[0] for r in plan.skipped] == [1, 3, 4]
+    assert sorted(kept) == [0, 2, 5] and bins != full_bins
+    for row, lp in kept.items():
+        assert torch.equal(lp, full[row]), row
+        assert not torch.equal(shifted[row], full[row]), row
 
 
 def test_a_row_that_trains_without_pi_old_is_refused() -> None:

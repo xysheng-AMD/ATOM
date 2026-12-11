@@ -2344,6 +2344,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
         and ``global_batch_size`` (seq-mean's), used as given -- and the rows to train. With
         ``algorithm.skip_zero_advantage`` the rows without a loss token of nonzero advantage go to
         ``skipped`` and the normalizers stay the whole batch's, so the gradient stays the same.
+        Under ``moe.r3`` a microbatch takes each of its rows' routes by batch row index
+        (``pack_microbatch_routes``), so the kept rows replay their own and the skipped rows'
+        are never read.
         """
         meta = dict(batch.meta)
         algo_name = str(meta.get("algorithm", "dapo")).lower()
@@ -2370,10 +2373,6 @@ class MegatronNativeEngine(MegatronBaseEngine):
             ):
                 raise ValueError(
                     "algorithm.skip_zero_advantage: a KL term gives rows without advantage a gradient"
-                )
-            if self._r3_enabled:
-                raise ValueError(
-                    "algorithm.skip_zero_advantage: moe.r3 replays the routes of every row"
                 )
             terms = self._token_counting_router_terms()
             if terms:
