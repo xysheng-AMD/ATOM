@@ -68,6 +68,26 @@ if not logger.handlers and not logging.getLogger().handlers:
     logger.addHandler(_h)
 
 
+def atom_finish_reason(reason: Any) -> str | None:
+    """ATOM's leave reason in ``VLLMRayServer``'s terms: "stop", "length" or "abort".
+
+    ATOM stops on its EOS id ("eos"), on any other stop id ("stop_<id>"), on a
+    stop string ("stop_sequence"), at max_tokens ("max_tokens"), or when the
+    request is aborted ("aborted"). An unknown reason passes through unchanged;
+    an ATOM that reports none gives ``None``.
+    """
+    if reason is None:
+        return None
+    reason = str(reason)
+    if reason == "eos" or reason.startswith("stop"):
+        return "stop"
+    if reason == "max_tokens":
+        return "length"
+    if reason == "aborted":
+        return "abort"
+    return reason
+
+
 class ATOMRayServer:
     """Ray actor hosting one ATOM AsyncLLMEngine on a colocated GPU."""
 
@@ -92,8 +112,8 @@ class ATOMRayServer:
         # ATOM's preemption counter is cumulative; keep the last reading so
         # each batch can report its own.
         self._preemptions_seen = 0
-        # Set by the first generate_group(); from then on every request goes
-        # through it (see AtomGroupPump).
+        # Set by the first generate() or generate_group(); from then on every
+        # request goes through it (see AtomGroupPump).
         self._pump: Any = None
 
     async def launch(self) -> bool:
@@ -316,30 +336,23 @@ class ATOMRayServer:
         sampling_params: dict[str, Any],
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        """One completion of ``prompt``, safe to run concurrently.
+
+        It always goes through the AtomGroupPump: ``engine.generate`` would wait
+        for every request on the engine and take their outputs too.
+        """
         if self.engine is None:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate()."
             )
-
-        prompt_ids = list(prompt)
-        rid = request_id or uuid4().hex
-        if self._pump is not None:
-            [result] = await self._generate_on_pump(prompt_ids, 1, sampling_params, rid)
-            return result
-        sp = self._build_sampling_params(sampling_params, prompt_length=len(prompt_ids))
-
-        def _generate_blocking():
-            return self.engine.generate([prompt_ids], sp, request_ids=[rid])[0]
-
-        out = await asyncio.get_event_loop().run_in_executor(None, _generate_blocking)
-        token_ids = list(out.get("token_ids", [])) if isinstance(out, dict) else []
-        logprobs = out.get("logprobs") if isinstance(out, dict) else None
-        return {
-            "text": out.get("text", "") if isinstance(out, dict) else "",
-            "prompt_token_ids": prompt_ids,
-            "token_ids": token_ids,
-            "logprobs": [float(x) for x in logprobs] if logprobs is not None else None,
-        }
+        self._group_pump()
+        [result] = await self._generate_on_pump(
+            list(prompt),
+            1,
+            sampling_params,
+            request_id or uuid4().hex,
+        )
+        return result
 
     async def generate_batch(
         self,
@@ -403,6 +416,9 @@ class ATOMRayServer:
                     "logprobs": (
                         [float(x) for x in logprobs] if logprobs is not None else None
                     ),
+                    "finish_reason": atom_finish_reason(
+                        out.get("finish_reason") if isinstance(out, dict) else None
+                    ),
                 }
             )
         return results
@@ -423,13 +439,18 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate_group()."
             )
+        self._group_pump()
+        return await self._generate_on_pump(
+            list(prompt), num_generations, sampling_params
+        )
+
+    def _group_pump(self) -> Any:
+        """The engine's AtomGroupPump, started on first use."""
         if self._pump is None:
             from atomrl.engine.inference.atom_group_pump import AtomGroupPump
 
             self._pump = AtomGroupPump(self.engine)
-        return await self._generate_on_pump(
-            list(prompt), num_generations, sampling_params
-        )
+        return self._pump
 
     async def _generate_on_pump(
         self,
@@ -452,6 +473,7 @@ class ATOMRayServer:
                     "logprobs": (
                         [float(x) for x in logprobs] if logprobs is not None else None
                     ),
+                    "finish_reason": atom_finish_reason(out.get("finish_reason")),
                 }
             )
         return results
@@ -1034,6 +1056,12 @@ class ATOMRayServer:
 
         from safetensors.torch import load_file
 
+        from atom.rollout.weight_sync import load_weights_via_shm
+        from atomrl.engine.inference.atom_moe_weight_sync import (
+            RecordingCoreManager,
+            assert_sync_applied,
+        )
+
         def read_weight_metadata() -> tuple[list[str], int]:
             index_path = os.path.join(weight_dir, "model.safetensors.index.json")
             if os.path.exists(index_path):
@@ -1069,10 +1097,10 @@ class ATOMRayServer:
         # carries FP32 master weights: Qwen3-8B's embedding alone is 2.3 GiB.
         # Sized from the safetensors headers, which give every tensor's bytes.
         bucket_size_mb = max(2048, -(-largest // (1 << 20)))
-        self.engine.load_weights(
-            weight_iter(),
-            bucket_size_mb=bucket_size_mb,
-            mode="shm",
+        core_mgr = RecordingCoreManager(self.engine.core_mgr)
+        load_weights_via_shm(core_mgr, weight_iter(), bucket_size_mb=bucket_size_mb)
+        assert_sync_applied(
+            core_mgr.buckets, context=f"shm reload, replica {self.replica_rank}"
         )
         logger.info(
             "ATOMRayServer[%d]: reloaded weights from %s", self.replica_rank, weight_dir
@@ -1107,12 +1135,21 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         max_concurrency: int = 64,
         base_seed: int | None = None,
         launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
+        sleep_keeps_weights: bool = False,
+        atomrl_model_runner: bool = False,
     ) -> None:
+        if sleep_keeps_weights and not atomrl_model_runner:
+            raise ValueError(
+                "atom_cfg.sleep_keeps_weights needs atom_cfg.atomrl_model_runner: "
+                "AtomRL's runner is what keeps the weights through a sleep"
+            )
         self.actor_wg = actor_wg
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
         self.max_concurrency = int(max_concurrency)
         self.base_seed = base_seed
+        self.sleep_keeps_weights = bool(sleep_keeps_weights)
+        self.atomrl_model_runner = bool(atomrl_model_runner)
         self.num_replicas = actor_wg.num_workers
         self.servers: list = []
         self.launch_hook = launch_hook
@@ -1192,6 +1229,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             env_vars["PYTHONPATH"] = (
                 startup_dir + os.pathsep + existing if existing else startup_dir
             )
+            if self.sleep_keeps_weights:
+                env_vars["ATOMRL_ATOM_SLEEP_KEEPS_WEIGHTS"] = "1"
             for key in (
                 "ATOMRL_CONSISTENT",
                 "ATOMRL_BI_ROUTER_GEMM",
@@ -1222,6 +1261,12 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 "disable_custom_all_reduce",
                 disable_custom_ar in ("1", "true", "True"),
             )
+            # Custom all-reduce follows disable_custom_all_reduce with either runner.
+            if self.atomrl_model_runner:
+                engine_kwargs.setdefault(
+                    "runner_qualname",
+                    "atomrl.engine.inference.model_runner_nocustomar.NoCustomARModelRunner",
+                )
 
             _dbg = os.environ.get("ATOMRL_DEBUG", "0") in ("1", "true", "True")
             if _dbg:

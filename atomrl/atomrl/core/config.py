@@ -372,6 +372,17 @@ class AtomConfig:
     enable_prefix_caching: bool = False
     online_quant_config: dict | None = None
     engine_kwargs: dict[str, Any] = field(default_factory=dict)
+    # A sleep moves the weights to pinned host memory and back instead of
+    # discarding them (ATOMRL_ATOM_SLEEP_KEEPS_WEIGHTS for every replica). A
+    # model whose sync leaves weights out needs it to sleep at all: V4.1 does not
+    # sync its frozen routed experts, so it would wake from ATOM's own sleep
+    # without them.
+    sleep_keeps_weights: bool = False
+    # AtomRL's ModelRunner for every replica (model_runner_nocustomar): what
+    # DeepSeek-V4.1 needs from a colocated ATOM (its FP8 linears requantized on a
+    # sync, the weights kept through a sleep) and tokens scored at the sampling
+    # temperature. None: on for a DeepSeek-V4.1 checkpoint, ATOM's own otherwise.
+    atomrl_model_runner: bool | None = None
 
 
 @dataclass
@@ -481,6 +492,9 @@ class TrainingConfig:
 class GenerationConfig:
     atom_cfg: AtomConfig = field(default_factory=AtomConfig)
     vllm_cfg: VLLMConfig = field(default_factory=VLLMConfig)
+    # Passed to the chat template of prompts (training and validation),
+    # e.g. {reasoning_effort: low} for DeepSeek-V4.1, whose template defaults to high.
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -578,6 +592,8 @@ class DAPOConfig:
     clip_ratio_high: float = 0.28
     clip_ratio_c: float = 3.0
     dynamic_sampling: bool = True
+    # false: a group's advantages are its rewards less their mean (verl's norm_adv_by_std_in_grpo)
+    norm_adv_by_std: bool = True
     token_level_pg: bool = True
     overlong_reward_shaping: bool = True
     loss_mode: str = (
@@ -793,6 +809,11 @@ class AlgorithmConfig:
     use_kl_in_reward: bool = (
         False  # apply KL penalty to token rewards before advantages
     )
+    # Take pi_old from the update's own forward (its log-probs, detached) instead of a separate
+    # log-prob pass. With one optimizer step a batch (the Ray path's single update) pi_old is the
+    # policy being updated: the ratio is 1 and the gradient the same. The trainer refuses it where
+    # pi_old would differ from that policy or is read before the update.
+    old_log_prob_from_update: bool = False
     # Policy loss registry (verl/trainer/ppo/core_algos.py L50-85)
     loss_mode: str = ""  # "" = use algorithm default; or "vanilla", "gspo", etc.
     loss_agg_mode: str = (
@@ -994,6 +1015,22 @@ class EvalConfig:
     temperature: float = 0.0
     top_p: float = 1.0
     top_k: int = -1
+    # Response budgets to validate at as well, after the one training uses, each logged under
+    # ``val@<budget>/``: a policy trained under a tight budget may only have learned to stop sooner.
+    extra_max_tokens: list[int] = field(default_factory=list)
+
+
+@dataclass
+class TrainInferDumpConfig:
+    """Write, for the first ``steps`` steps of a Ray-controller run, every response token's log-prob
+    as the rollout engine sampled it and as the trainer scored it (twice, to see whether the trainer
+    repeats itself), plus ``greedy_repeats`` greedy generations of the same prompts, whose common
+    prefixes give the rollout engine's own run-to-run noise. Read by
+    ``python -m atomrl.utils.train_infer_diff <dir>``. Empty ``dir``: off."""
+
+    dir: str = ""
+    steps: int = 1
+    greedy_repeats: int = 2
 
 
 @dataclass
@@ -1321,10 +1358,14 @@ class AtomRLConfig:
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     insight: InsightConfig = field(default_factory=InsightConfig)
+    train_infer_dump: TrainInferDumpConfig = field(default_factory=TrainInferDumpConfig)
     num_training_steps: int = 1000
     seed: int = 42
     val_dataset: str = ""
     val_steps: int = 0  # validate every N steps; 0 = no validation
+    # Validate once before the first step of a run that starts from step 0 (logged as
+    # step 0), as verl's trainer.val_before_train: the baseline the later ones compare to.
+    val_before_train: bool = False
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:
