@@ -170,6 +170,18 @@ def _hf_metadata_dir(model_name: str, files: list[str]) -> Path:
         return path
 
 
+def _place_hf_metadata(src_dir: Path, sync_dir: Path, files: list[str]) -> None:
+    """Put `files` of `src_dir` next to the synced weights in `sync_dir`, which outlives a run.
+    Each goes in as a new file without the source's mode: a read-only source's, copied over,
+    would make the next copy onto it fail though the file is ours. One the model has not got is
+    removed, so the rollout never reads another model's."""
+    for name in files:
+        dst = sync_dir / name
+        dst.unlink(missing_ok=True)
+        if (src_dir / name).exists():
+            shutil.copyfile(src_dir / name, dst)
+
+
 def _response_token_ids(
     sequence: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -2038,10 +2050,7 @@ class RLTrainer:
             "generation_config.json",
         ]
         orig = _hf_metadata_dir(self.config.policy.model_name, metadata_files)
-        for fname in metadata_files:
-            src = orig / fname
-            if src.exists():
-                shutil.copy2(str(src), str(sync_dir / fname))
+        _place_hf_metadata(orig, sync_dir, metadata_files)
 
         save_time = time.time() - t0
         logger.info(
@@ -2976,10 +2985,7 @@ class RLTrainer:
                 "merges.txt",
             ]
             orig = _hf_metadata_dir(self.config.policy.model_name, metadata_files)
-            for fname in metadata_files:
-                src = orig / fname
-                if src.exists():
-                    shutil.copy2(str(src), str(sync_dir / fname))
+            _place_hf_metadata(orig, sync_dir, metadata_files)
 
             save_time = time.time() - t0
             logger.info(
