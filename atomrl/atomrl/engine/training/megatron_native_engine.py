@@ -22,6 +22,7 @@ import os
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -2313,16 +2314,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return super().engine_update_policy(batch)
         return self._pp_update_policy(batch)
 
-    def _pp_update_policy(self, batch) -> dict[str, float]:
-        from megatron.core.pipeline_parallel import get_forward_backward_func
-
-        if batch.batch_size == 0 and not getattr(self, "_is_moe", False):
-            return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
-        self._pp_setup_config()
+    def _update_plan(self, batch) -> SimpleNamespace:
+        """What an update takes from `batch` before any forward: the loss settings in its meta --
+        among them the normalizers, ``bnt`` (the whole batch's loss tokens, token-mean's denominator)
+        and ``global_batch_size`` (seq-mean's), used as given -- and the rows to train. With
+        ``algorithm.skip_zero_advantage`` the rows without a loss token of nonzero advantage go to
+        ``skipped`` and the normalizers stay the whole batch's, so the gradient stays the same.
+        """
         meta = dict(batch.meta)
         algo_name = str(meta.get("algorithm", "dapo")).lower()
-        temperature = float(meta.get("temperature", 1.0) or 1.0)
-        bnt = meta.get("batch_num_tokens")
         dp = int(meta.get("dp_size", self.get_data_parallel_size()) or 1)
         algo_cfg_full = meta.get("algo_config", {}) or {}
         _sub = algo_cfg_full.get(algo_name)
@@ -2332,11 +2332,6 @@ class MegatronNativeEngine(MegatronBaseEngine):
             v = _sub.get(key, algo_cfg_full.get(key, default))
             return default if v is None else v
 
-        loss_agg_mode = _cfg("loss_agg_mode", "token-mean")
-        global_batch_size = meta.get("global_batch_size") or batch.batch_size * dp
-        sc = ScoreCentering.from_algo_config(algo_cfg_full)
-        # Entropy for the skipped old-log-prob pass; not reconstructed under CP.
-        want_entropy = bool(_cfg("force_on_policy_ratio", False)) and self._cp == 1
         t = batch.tensors
         seqs = t["input_ids"]
         am = t.get("attention_mask")
@@ -2360,6 +2355,108 @@ class MegatronNativeEngine(MegatronBaseEngine):
             for row in rows:
                 (kept if self._row_trains(t, *row) else skipped).append(row)
             rows = kept
+        return SimpleNamespace(
+            t=t,
+            seqs=seqs,
+            rows=rows,
+            skipped=skipped,
+            algo_name=algo_name,
+            cfg=_cfg,
+            bnt=meta.get("batch_num_tokens"),
+            dp=dp,
+            loss_agg_mode=_cfg("loss_agg_mode", "token-mean"),
+            global_batch_size=meta.get("global_batch_size") or batch.batch_size * dp,
+            temperature=float(meta.get("temperature", 1.0) or 1.0),
+            sc=ScoreCentering.from_algo_config(algo_cfg_full),
+            # Entropy for the skipped old-log-prob pass; not reconstructed under CP.
+            want_entropy=bool(_cfg("force_on_policy_ratio", False)) and self._cp == 1,
+            in_loss_is=meta.get("in_loss_rollout_is"),
+        )
+
+    def _bin_policy_loss(
+        self, plan, rows, token_lps, in_schedule, head_lps=None, token_ents=None
+    ):
+        """One packed microbatch's loss as handed to Megatron's schedule -- which divides it by the
+        schedule's microbatch count `in_schedule` and multiplies it by CP, both undone here -- and
+        its statistics; the loss is None for a bin without a row that has one. `head_lps` and
+        `token_ents` are each row's sampler-head log-probs and no-grad entropy, when the plan's
+        score centering and force_on_policy_ratio want them."""
+        bin_loss = None
+        agg = {
+            "loss": 0.0,
+            "n": 0,
+            "ppo_kl_sum": 0.0,
+            "ppo_kl_tok": 0.0,
+            "rc_kl_sum": 0.0,
+            "rc_kl_tok": 0.0,
+            "sc": {},
+            **dict.fromkeys(_ON_POLICY_STATS, 0.0),
+            "clip_sum": 0.0,
+        }
+        head_lps = head_lps or [None] * len(rows)
+        token_ents = token_ents or [None] * len(rows)
+        for (r, start, _L), token_lp, head_lp, token_ent in zip(
+            rows, token_lps, head_lps, token_ents
+        ):
+            loss, stats = self._row_policy_loss(
+                plan.t,
+                r,
+                start,
+                token_lp,
+                plan.algo_name,
+                plan.cfg,
+                plan.bnt,
+                plan.dp,
+                plan.loss_agg_mode,
+                plan.global_batch_size,
+                head_lp=head_lp,
+                sc=plan.sc,
+                token_ent=token_ent,
+                in_loss_is=plan.in_loss_is,
+            )
+            if loss is None:
+                continue
+            bin_loss = loss if bin_loss is None else bin_loss + loss
+            _accum_sc(agg["sc"], stats["sc"])
+            agg["loss"] += stats["loss"]
+            agg["n"] += 1
+            for key in (
+                "ppo_kl_sum",
+                "ppo_kl_tok",
+                "rc_kl_sum",
+                "rc_kl_tok",
+                "clip_sum",
+                *_ON_POLICY_STATS,
+            ):
+                agg[key] += stats[key]
+            for key in stats:
+                if key.startswith("mismatch_"):
+                    agg[key] = agg.get(key, 0.0) + stats[key]
+        if bin_loss is None:
+            return None, agg
+        # Megatron's two-value loss contract applies ``*cp/num_mb``, with
+        # num_mb this schedule's microbatches. Cancel both factors here. CP
+        # is already accounted for by the differentiable reconstruction's
+        # backward SUM followed by DDP's DP×CP average; retaining the
+        # schedule's CP multiplier would make CP=2 gradients exactly 2x too
+        # large.
+        return bin_loss * in_schedule / self._cp, agg
+
+    def _pp_update_policy(self, batch) -> dict[str, float]:
+        from megatron.core.pipeline_parallel import get_forward_backward_func
+
+        if batch.batch_size == 0 and not getattr(self, "_is_moe", False):
+            return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
+        self._pp_setup_config()
+        plan = self._update_plan(batch)
+        t, seqs, rows, skipped, _cfg = (
+            plan.t,
+            plan.seqs,
+            plan.rows,
+            plan.skipped,
+            plan.cfg,
+        )
+        temperature = plan.temperature
         mbs = self._build_microbatches(seqs, rows)
         # MoE: lockstep the microbatch count across the EP group (all-to-all).
         mbs = self._pad_mbs_for_ep(mbs)
@@ -2397,18 +2494,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     else output_tensor
                 )
                 logits = self._packed_logits(lt, temperature)
-                bin_loss = None
-                agg = {
-                    "loss": 0.0,
-                    "n": 0,
-                    "ppo_kl_sum": 0.0,
-                    "ppo_kl_tok": 0.0,
-                    "rc_kl_sum": 0.0,
-                    "rc_kl_tok": 0.0,
-                    "sc": {},
-                    **dict.fromkeys(_ON_POLICY_STATS, 0.0),
-                    "clip_sum": 0.0,
-                }
+                rows_lp = []
                 for k, (r, start, _L) in enumerate(mb["rows"]):
                     ids_k = mb["ids_list"][k]
                     # No temperature here: `logits` is already divided by it above.
@@ -2418,63 +2504,35 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         layouts[k],
                         training=True,
                         want_entropy=False,
-                        extra_ids=sc.head_ids(
+                        extra_ids=plan.sc.head_ids(
                             t, r, start, ids_k.numel() - 1, logits.device
                         ),
-                        chunk_rows=sc.chunk_rows,
+                        chunk_rows=plan.sc.chunk_rows,
                     )
-                    if head_lp is not None:
-                        head_lp = head_lp.unsqueeze(0)
-                    token_lp = token_lp.view(1, -1)
                     token_ent = None
-                    if want_entropy:
+                    if plan.want_entropy:
                         local = logits[
                             layouts[k]["local_start"] : layouts[k]["local_end"]
                         ]
-                        token_ent = self._row_entropy_nograd(
-                            local[:-1], mb["ids_list"][k][1:]
+                        token_ent = self._row_entropy_nograd(local[:-1], ids_k[1:])
+                    rows_lp.append(
+                        (
+                            token_lp.view(1, -1),
+                            head_lp.unsqueeze(0) if head_lp is not None else None,
+                            token_ent,
                         )
-                    loss, stats = self._row_policy_loss(
-                        t,
-                        r,
-                        start,
-                        token_lp,
-                        algo_name,
-                        _cfg,
-                        bnt,
-                        dp,
-                        loss_agg_mode,
-                        global_batch_size,
-                        head_lp=head_lp,
-                        sc=sc,
-                        token_ent=token_ent,
-                        in_loss_is=meta.get("in_loss_rollout_is"),
                     )
-                    if loss is None:
-                        continue
-                    bin_loss = loss if bin_loss is None else bin_loss + loss
-                    _accum_sc(agg["sc"], stats["sc"])
-                    agg["loss"] += stats["loss"]
-                    agg["n"] += 1
-                    agg["ppo_kl_sum"] += stats["ppo_kl_sum"]
-                    agg["ppo_kl_tok"] += stats["ppo_kl_tok"]
-                    agg["rc_kl_sum"] += stats["rc_kl_sum"]
-                    agg["rc_kl_tok"] += stats["rc_kl_tok"]
-                    for key in _ON_POLICY_STATS:
-                        agg[key] += stats[key]
-                    for key in stats:
-                        if key.startswith("mismatch_"):
-                            agg[key] = agg.get(key, 0.0) + stats[key]
-                    agg["clip_sum"] += stats["clip_sum"]
+                bin_loss, agg = self._bin_policy_loss(
+                    plan,
+                    mb["rows"],
+                    [lp for lp, _, _ in rows_lp],
+                    in_schedule[0],
+                    head_lps=[head for _, head, _ in rows_lp],
+                    token_ents=[ent for _, _, ent in rows_lp],
+                )
                 if bin_loss is None:
                     bin_loss = logits.sum() * 0.0
-                # Megatron's two-value loss contract applies ``*cp/num_mb``, with
-                # num_mb this schedule's microbatches. Cancel both factors here. CP
-                # is already accounted for by the differentiable reconstruction's
-                # backward SUM followed by DDP's DP×CP average; retaining the
-                # schedule's CP multiplier would make CP=2 gradients exactly 2x too
-                # large.
-                return bin_loss * in_schedule[0] / self._cp, agg
+                return bin_loss, agg
 
             return out, loss_func
 

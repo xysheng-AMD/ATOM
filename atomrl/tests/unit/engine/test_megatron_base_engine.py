@@ -1500,3 +1500,92 @@ def test_skipping_rows_without_advantage_is_refused_off_the_native_engine() -> N
         trainer._check_skip_zero_advantage()
     trainer.config.policy.training_backend = "megatron_native"
     trainer._check_skip_zero_advantage()
+
+
+def _zero_advantage_batch(algorithm, loss_agg_mode, skip):
+    """Six rows, one left-padded, three without advantage; the whole batch's normalizers in meta."""
+    g = torch.Generator().manual_seed(9)
+    rows, width = 6, 9
+    ids = torch.randint(1, 50, (rows, width), generator=g)
+    attention = torch.ones(rows, width, dtype=torch.long)
+    attention[0, :2] = 0
+    response = torch.zeros(rows, width - 1)
+    response[:, 3:] = 1.0
+    advantages = torch.tensor([1.0, 0.0, -0.5, 0.0, 0.0, 0.7], dtype=torch.float64)
+    old = torch.randn(rows, width - 1, generator=g, dtype=torch.float64) - 2.0
+    meta = {
+        "algorithm": algorithm,
+        "batch_num_tokens": int(response.sum()),
+        "dp_size": 1,
+        "global_batch_size": rows,
+        "algo_config": {
+            "skip_zero_advantage": skip,
+            algorithm: {"loss_agg_mode": loss_agg_mode, "clip_ratio_c": 10.0},
+        },
+    }
+    tensors = {
+        "input_ids": ids,
+        "attention_mask": attention,
+        "response_mask": response,
+        "advantages": advantages,
+        "old_log_probs": old,
+    }
+    return DataProto(tensors=tensors, meta=meta)
+
+
+def _update_loss_and_grads(batch):
+    """The update's loss and each row's gradient through `_update_plan` and `_bin_policy_loss`, two
+    rows a microbatch, each microbatch's loss divided by their count as Megatron's schedule does.
+    """
+    engine = object.__new__(MegatronNativeEngine)
+    engine._cp, engine._r3_enabled = 1, False
+    plan = engine._update_plan(batch)
+    seqs, mask = batch.tensors["input_ids"], batch.tensors["attention_mask"]
+    token_lp = {}
+    for row in engine._collect_rows(seqs, mask):
+        g = torch.Generator().manual_seed(100 + row[0])
+        token_lp[row] = (
+            torch.randn(1, row[2] - 1, generator=g, dtype=torch.float64) - 2.0
+        ).requires_grad_()
+    bins = [plan.rows[i : i + 2] for i in range(0, len(plan.rows), 2)]
+    total = 0.0
+    for rows in bins:
+        loss, _ = engine._bin_policy_loss(
+            plan, rows, [token_lp[r] for r in rows], len(bins)
+        )
+        if loss is not None:
+            total = total + loss / len(bins)
+    leaves = list(token_lp.values())
+    grads = torch.autograd.grad(total, leaves, allow_unused=True)
+    return plan, total, dict(zip(token_lp, grads))
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "loss_agg_mode"),
+    [("dapo", "token-mean"), ("grpo", "seq-mean-token-mean")],
+)
+def test_leaving_out_rows_without_advantage_keeps_the_loss_and_gradient(
+    algorithm, loss_agg_mode
+) -> None:
+    """The rows without advantage leave the update, the normalizers stay the whole batch's (token
+    count for token-mean, row count for seq-mean-token-mean), so the loss agrees to rounding (1e-12
+    relative, float64; the microbatches differ) and every trained row's gradient bit for bit. An
+    update that normalized by the rows it trains would scale both up and fail here."""
+    full_plan, full, full_grads = _update_loss_and_grads(
+        _zero_advantage_batch(algorithm, loss_agg_mode, skip=False)
+    )
+    plan, loss, grads = _update_loss_and_grads(
+        _zero_advantage_batch(algorithm, loss_agg_mode, skip=True)
+    )
+
+    assert [r[0] for r in plan.skipped] == [1, 3, 4] and not full_plan.skipped
+    assert (plan.bnt, plan.global_batch_size) == (
+        full_plan.bnt,
+        full_plan.global_batch_size,
+    )
+    torch.testing.assert_close(loss, full, rtol=1e-12, atol=0)
+    for row, grad in full_grads.items():
+        if row in plan.skipped:
+            assert grads[row] is None and torch.equal(grad, torch.zeros_like(grad))
+        else:
+            assert torch.equal(grads[row], grad), row
