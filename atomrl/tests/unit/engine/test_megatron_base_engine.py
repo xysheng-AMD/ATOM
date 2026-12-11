@@ -1589,3 +1589,34 @@ def test_leaving_out_rows_without_advantage_keeps_the_loss_and_gradient(
             assert grads[row] is None and torch.equal(grad, torch.zeros_like(grad))
         else:
             assert torch.equal(grads[row], grad), row
+
+
+def test_skipping_rows_without_advantage_is_refused_where_the_router_counts_every_token() -> (
+    None
+):
+    class TopKRouter(torch.nn.Module):
+        def __init__(self, **config):
+            super().__init__()
+            base = {
+                "moe_router_enable_expert_bias": True,
+                "moe_router_bias_update_rate": 0.0,
+                "moe_aux_loss_coeff": 0.0,
+                "moe_z_loss_coeff": None,
+            }
+            self.config = SimpleNamespace(**{**base, **config})
+
+    engine = object.__new__(MegatronNativeEngine)
+    engine._r3_enabled = False
+    batch = _zero_advantage_batch("dapo", "token-mean", skip=True)
+    for config, refused in (
+        ({}, None),
+        ({"moe_router_bias_update_rate": 1e-3}, "expert-bias update"),
+        ({"moe_aux_loss_coeff": [0.0, 1e-4]}, "auxiliary loss"),
+        ({"moe_z_loss_coeff": 1e-3}, "z-loss"),
+    ):
+        engine.module = torch.nn.Sequential(TopKRouter(**config))
+        if refused is None:
+            assert [r[0] for r in engine._update_plan(batch).skipped] == [1, 3, 4]
+        else:
+            with pytest.raises(ValueError, match=refused):
+                engine._update_plan(batch)

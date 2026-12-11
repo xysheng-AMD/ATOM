@@ -2314,6 +2314,30 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return super().engine_update_policy(batch)
         return self._pp_update_policy(batch)
 
+    def _token_counting_router_terms(self) -> list[str]:
+        """The router terms that count every forwarded token, which leaving rows out of an update
+        would change: the expert-bias update, the auxiliary loss, the z-loss."""
+        terms = set()
+        module = getattr(self, "module", None)
+        for m in module.modules() if module is not None else ():
+            cfg = (
+                getattr(m, "config", None)
+                if type(m).__name__.endswith("Router")
+                else None
+            )
+            if cfg is None:
+                continue
+            if getattr(cfg, "moe_router_enable_expert_bias", False) and getattr(
+                cfg, "moe_router_bias_update_rate", 0.0
+            ):
+                terms.add("the router's expert-bias update")
+            aux = getattr(cfg, "moe_aux_loss_coeff", 0.0)
+            if any(aux) if isinstance(aux, (list, tuple)) else aux:
+                terms.add("the router's auxiliary loss")
+            if getattr(cfg, "moe_z_loss_coeff", None):
+                terms.add("the router's z-loss")
+        return sorted(terms)
+
     def _update_plan(self, batch) -> SimpleNamespace:
         """What an update takes from `batch` before any forward: the loss settings in its meta --
         among them the normalizers, ``bnt`` (the whole batch's loss tokens, token-mean's denominator)
@@ -2350,6 +2374,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
             if self._r3_enabled:
                 raise ValueError(
                     "algorithm.skip_zero_advantage: moe.r3 replays the routes of every row"
+                )
+            terms = self._token_counting_router_terms()
+            if terms:
+                raise ValueError(
+                    f"algorithm.skip_zero_advantage: {', '.join(terms)} counts every forwarded token"
                 )
             kept = []
             for row in rows:
