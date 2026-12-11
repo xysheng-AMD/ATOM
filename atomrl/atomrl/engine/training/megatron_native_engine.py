@@ -2668,6 +2668,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             **streamed_metrics,
         }
         if _cfg("skip_zero_advantage", False):
+            # Counts of this rank's shard; the controller averages them over the DP ranks.
             metrics["zero_adv/skipped_rows"] = float(len(skipped))
             metrics["zero_adv/skipped_tokens"] = skipped_tok
         if ppo_kl_tok > 0:

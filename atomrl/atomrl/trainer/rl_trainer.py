@@ -6766,6 +6766,8 @@ class RLTrainer:
             )
             # verl-aligned actor/entropy: token-weighted mean over response tokens.
             if pi_old_rows is not None:
+                # The share of the whole batch's rows whose pi_old was computed, the rows that
+                # train (every row's when they are fewer than the actor workers).
                 metrics["zero_adv/pi_old_rows"] = float(pi_old_rows.float().mean())
             if entropy_full is not None:
                 _em = response_mask.to(entropy_full.device).to(entropy_full.dtype)
