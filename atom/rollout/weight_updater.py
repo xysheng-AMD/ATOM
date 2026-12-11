@@ -3,6 +3,7 @@
 
 import contextlib
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -18,7 +19,8 @@ from atom.model_loader.weight_names import (
     shared_expert_slot_name,
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
-from atom.model_ops.lora import LoRAFactor
+from atom.model_ops.lora import AdapterActivity, ExpertLoRAFactor, LoRAFactor
+from atom.rollout.memory_manager import release_cudagraphs
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
@@ -30,6 +32,9 @@ from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord
 
 logger = logging.getLogger("atom")
+
+# A dotted component that is a number, as a trainer numbers each expert.
+_NUMBERED = re.compile(r"\.(\d+)(?=\.)")
 
 # The fused buffers a routed-expert weight can land in, and the shard ids that
 # together make up one expert's slice of each. Re-establishing the layout works
@@ -334,10 +339,36 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """Whether *name* resolves to an adapter factor, directly or as one
         shard of a factor a packed projection's checkpoint parts share."""
         entry = param_to_module.get(name)
+        if entry is None and self._resolve_expert_adapter(name, param_to_module):
+            return True
         if entry is None:
             resolved = self._resolve_packed_name(name, param_to_module)
             entry = None if resolved is None else param_to_module[resolved[0]]
         return entry is not None and isinstance(entry[0], LoRAFactor)
+
+    @staticmethod
+    def _resolve_expert_adapter(
+        name: str, param_to_module: dict
+    ) -> tuple[str, int] | None:
+        """(parameter name, expert id) of one expert's adapter factor, which a
+        trainer names ``<experts>.<e>.<factor>.weight`` and ATOM stacks as
+        ``<experts>.<factor>.weight`` (`ExpertLoRAFactor`); None otherwise."""
+        for index in _NUMBERED.finditer(name):
+            stacked = name[: index.start()] + name[index.end() :]
+            entry = param_to_module.get(stacked)
+            if entry is not None and isinstance(entry[0], ExpertLoRAFactor):
+                return stacked, int(index.group(1))
+        return None
+
+    def _apply_expert_adapter(self, name: str, tensor, param_to_module: dict) -> str:
+        resolved = self._resolve_expert_adapter(name, param_to_module)
+        if resolved is None:
+            return "skipped"
+        stacked, expert = resolved
+        module, param_name, param = param_to_module[stacked]
+        self._synced_by_module(module, param_name, tensor, expert)
+        self._sync.credit_part(param, expert, module.held)
+        return "updated"
 
     def _names_a_shard_of_itself(self, name: str, param_to_module: dict) -> bool:
         resolved = self._resolve_packed_name(name, param_to_module)
@@ -466,8 +497,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> str:
         """A name that is not a parameter of the model as ATOM built it.
 
-        Either one expert of a fused MoE, or one shard of a packed module.
+        Either one expert of a fused MoE, one expert's adapter factor, or one
+        shard of a packed module.
         """
+        result = self._apply_expert_adapter(name, tensor, param_to_module)
+        if result != "skipped":
+            return result
         name = self._fused_shared_expert_name(name, param_to_module) or name
         result = self._apply_expert_weight(name, tensor, param_to_module)
         if result == "skipped":
@@ -1275,6 +1310,11 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                         f"{name} is no LoRA adapter of this model, which takes "
                         f"its adapters alone in a sync: the base stays as loaded"
                     )
+                expert = self._resolve_expert_adapter(name, param_to_module)
+                if expert is not None:
+                    why = param_to_module[expert[0]][0].refusal(expert[1], tensor.shape)
+                    if why is not None:
+                        raise ValueError(f"{name}: {why}")
                 self._refuse_unscaled_fp8(name, tensor, param_to_module)
                 sync.take(name)
 
@@ -1488,6 +1528,26 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         _synchronize(self.device)
         for hook in hooks:
             hook()
+        self._recapture_if_a_path_changed(model)
+
+    def _recapture_if_a_path_changed(self, model) -> None:
+        """Recapture the graphs if this sync moved a module onto another path
+        (`AdapterActivity`): what a graph replays was chosen when it was
+        captured. Live graphs mean the weights and the KV pool are on the device,
+        so they are recaptured here; graphs a sleep released are recaptured at
+        the wake."""
+        if not any(
+            isinstance(m, AdapterActivity) and m.changed for m in model.modules()
+        ):
+            return
+        if getattr(self, "enforce_eager", True) or getattr(
+            self, "_graphs_released_for_sleep", False
+        ):
+            return
+        logger.info(f"{self.label}: recapturing CUDA graphs for the adapters' new path")
+        release_cudagraphs(self)
+        self.capture_cudagraph()
+        self._graphs_released_for_sleep = False
 
     def _params_a_full_sync_rewrites(self) -> dict[str, torch.nn.Parameter]:
         """The parameters the checkpoint wrote at load, the ones a trainer's

@@ -32,7 +32,17 @@ How each adapter follows its projection's TP layout:
 
 import logging
 
-from atom.model_ops.lora import KERNEL_RANKS, LoRAFactor, Placement, attach_lora
+import torch
+
+from atom.model_ops.lora import (
+    KERNEL_RANKS,
+    AdapterActivity,
+    ExpertLoRAFactor,
+    LoRAFactor,
+    Placement,
+    attach_lora,
+    interleave_rows,
+)
 
 logger = logging.getLogger("atom")
 
@@ -43,6 +53,8 @@ SHARED_EXPERT_TARGETS = (
     "ffn.shared_experts.w2",
 )
 TARGETS = ATTENTION_TARGETS + SHARED_EXPERT_TARGETS
+# Not among the defaults: see `attach_routed_expert_lora`.
+ROUTED_EXPERTS = "ffn.experts"
 # Checkpoint projections ATOM computes as one GEMM, adapted together or not at
 # all: the GEMM's factors hold both, and a sync completes them only whole.
 FUSED_TARGETS = (
@@ -52,13 +64,14 @@ FUSED_TARGETS = (
 
 
 def lora_targets(lora_config) -> tuple[str, ...]:
-    """The targets of ``lora_config``, in `TARGETS` order; every one when it
-    names none."""
+    """The targets of ``lora_config``, in `TARGETS` order (`ROUTED_EXPERTS`
+    last); every one of `TARGETS` when it names none."""
     wanted = set(lora_config.targets or TARGETS)
-    unknown = sorted(wanted - set(TARGETS))
+    every = (*TARGETS, ROUTED_EXPERTS)
+    unknown = sorted(wanted - set(every))
     if unknown:
         raise ValueError(
-            f"lora_config.targets {unknown}: DeepSeek-V4.1 adapts {list(TARGETS)}"
+            f"lora_config.targets {unknown}: DeepSeek-V4.1 adapts {list(every)}"
         )
     for pair in FUSED_TARGETS:
         if len(wanted & set(pair)) == 1:
@@ -66,7 +79,7 @@ def lora_targets(lora_config) -> tuple[str, ...]:
                 f"lora_config.targets: {pair[0]} and {pair[1]} are one GEMM here; "
                 f"adapt both or neither"
             )
-    return tuple(t for t in TARGETS if t in wanted)
+    return tuple(t for t in every if t in wanted)
 
 
 def lora_refusal(hf_config) -> str | None:
@@ -172,6 +185,66 @@ def attach_shared_expert_lora(expert, targets, rank: int, scale: float) -> None:
         attach_lora(expert.w2, *_row_parallel(expert.w2, rank, inter), scale)
 
 
+def attach_routed_expert_lora(experts, rank: int, scale: float) -> None:
+    """Adapters on a layer's routed experts, as verl #8403 trains them
+    (Megatron-Lite's ``SharedOuterExpertLoRA``): gate_up's ``A`` [rank, dim] and
+    down's ``B`` [dim, rank] are the layer's, every expert's; gate_up's ``B``
+    [2 * inter, rank] (gate rows over up rows) and down's ``A`` [rank, inter]
+    are each expert's own. A trainer sends the layer's as
+    ``layers.{i}.ffn.experts.lora_gate_up_A.weight`` / ``.lora_down_B.weight``
+    and expert e's as ``layers.{i}.ffn.experts.{e}.lora_gate_up_B.weight`` /
+    ``.lora_down_A.weight``, by global expert id.
+
+    ``experts`` (a `FusedMoE`) holds them as its weights are held: the experts
+    this rank owns (``expert_map`` under EP), its TP part of the intermediate
+    width padded to the weights', and gate_up's ``B`` rows in the order the
+    weights' rows are -- gate and up 16 rows at a time where the method keeps
+    them interleaved, as stage 1 then writes its pre-activation."""
+    inter = experts.intermediate_size_per_partition
+    padded = experts.w13_weight.shape[1] // 2
+    dim = experts.hidden_size
+    num_global = experts.expert_layout.num_routed
+    if experts.expert_map is None:
+        local = {e: e for e in range(num_global)}
+    else:
+        owned = experts.expert_map[:num_global].tolist()
+        local = {e: slot for e, slot in enumerate(owned) if slot >= 0}
+    tp_rank, tp_size = experts.tp_rank, experts.tp_size
+    full = inter * tp_size
+    cut = slice(tp_rank * inter, (tp_rank + 1) * inter)
+    block = 16 if getattr(experts.quant_method, "is_guinterleave", False) else None
+
+    def pad_rows(rows):
+        return torch.nn.functional.pad(rows, (0, 0, 0, padded - inter))
+
+    def gate_up_b(sent):
+        gate, up = pad_rows(sent[:full][cut]), pad_rows(sent[full:][cut])
+        if block is None:
+            return torch.cat((gate, up))
+        return interleave_rows(gate, up, block)
+
+    def down_a(sent):
+        return torch.nn.functional.pad(sent[:, cut], (0, padded - inter))
+
+    experts.lora_gate_up_A = _whole(rank, dim)
+    experts.lora_down_B = _whole(dim, rank)
+    experts.lora_gate_up_B = ExpertLoRAFactor(
+        local, num_global, 2 * padded, rank, (2 * full, rank), gate_up_b
+    )
+    experts.lora_down_A = ExpertLoRAFactor(
+        local, num_global, rank, padded, (rank, full), down_a
+    )
+    experts.lora_scale = float(scale)
+    # gate_up's delta is zero with its B, down's with its B
+    experts.routed_lora_activity = AdapterActivity(
+        (experts.lora_gate_up_B, experts.lora_down_B), "routed-expert LoRA"
+    )
+
+
+def has_routed_expert_lora(experts) -> bool:
+    return isinstance(getattr(experts, "lora_gate_up_B", None), ExpertLoRAFactor)
+
+
 def attach_adapters(model, lora_config) -> None:
     """Give the layers of ``model`` (a `DeepseekV41ForCausalLM`, built and
     not yet loaded) that ``lora_config`` names the adapters it asks for."""
@@ -179,6 +252,14 @@ def attach_adapters(model, lora_config) -> None:
     if refusal is not None:
         raise ValueError(f"lora_config: DeepSeek-V4.1 takes no adapters on {refusal}")
     targets = lora_targets(lora_config)
+    if ROUTED_EXPERTS in targets:
+        from atom.model_ops.routed_expert_lora import unsupported_reason
+
+        reason = unsupported_reason()
+        if reason is not None:
+            raise ValueError(
+                f"lora_config.targets: {ROUTED_EXPERTS} cannot run here: {reason}"
+            )
     shared = [t for t in targets if t in SHARED_EXPERT_TARGETS]
     layers = (
         range(len(model.layers)) if lora_config.layers is None else lora_config.layers
@@ -190,6 +271,10 @@ def attach_adapters(model, lora_config) -> None:
         )
     for layer in (model.layers[i] for i in layers):
         attach_attention_lora(layer.attn, targets, lora_config.rank, lora_config.scale)
+        if ROUTED_EXPERTS in targets:
+            attach_routed_expert_lora(
+                layer.ffn.experts, lora_config.rank, lora_config.scale
+            )
         if not shared:
             continue
         moe = layer.ffn
@@ -217,7 +302,11 @@ def attach_adapters(model, lora_config) -> None:
     )
     # a fused pair's GEMM stacks both adapters: its factors are twice the rank
     fused = {target for pair in FUSED_TARGETS for target in pair}
-    ranks = {lora_config.rank * (2 if t in fused else 1) for t in targets}
+    ranks = {
+        lora_config.rank * (2 if t in fused else 1)
+        for t in targets
+        if t != ROUTED_EXPERTS
+    }
     slow = sorted(ranks - set(KERNEL_RANKS))
     if slow:
         logger.warning(

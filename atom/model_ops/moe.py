@@ -81,6 +81,10 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.routed_expert_lora import (
+    fused_moe_with_adapters,
+    routed_lora_active,
+)
 from atom.model_ops.routed_experts import (
     record_routed_experts,
     routed_experts_recorder,
@@ -2515,6 +2519,28 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 "swiglu_limit": getattr(layer, "swiglu_limit", 10.0),
             }
 
+        if routed_lora_active(layer):
+            if self.fused_experts is not None or use_triton_now or herd_topk:
+                raise NotImplementedError(
+                    "routed-expert LoRA runs aiter's FlyDSL experts without an EP "
+                    "transport, Triton experts or HERD routing"
+                )
+            if x_scale is not None or apply_router_weight_on_input:
+                raise NotImplementedError(
+                    "routed-expert LoRA takes BF16 rows, routing weights on output"
+                )
+            return fused_moe_with_adapters(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                expert_mask=layer.expert_mask,
+                num_local_tokens=scheduled_tokens_gpu,
+                swiglu_limit=moe_extra_args["swiglu_limit"],
+                interleaved=self.is_guinterleave,
+                hidden_pad=self.hidden_pad,
+                intermediate_pad=self.intermediate_pad or 0,
+            )
         if self.fused_experts is None:
             # Serves prefill as well as decode: the gfx1250 gluon kernel's
             # prefill bug is fixed, and process_weights_after_loading no longer

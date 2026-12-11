@@ -22,10 +22,13 @@ Kept free of AITER so the factors and their arithmetic can be unit-tested on
 a CPU.
 """
 
+import logging
 from dataclasses import dataclass
 
 import torch
 from torch import nn
+
+logger = logging.getLogger("atom")
 
 try:
     from atom.model_ops.lora_kernels import RANKS as KERNEL_RANKS
@@ -115,6 +118,101 @@ class LoRAFactor(nn.Module):
             placement.row : placement.row + rows, placement.col : placement.col + cols
         ].copy_(piece)
         return True
+
+
+class ExpertLoRAFactor(LoRAFactor):
+    """One factor of every local expert of a fused MoE, stacked: ``weight``
+    [local experts, rows, cols].
+
+    A trainer sends expert e's factor whole, as ``<experts>.<e>.<factor>.weight``,
+    which a sync hands this factor with shard id e. ``local`` maps the global
+    ids this rank holds to their slots; a tensor of another rank's expert is
+    taken and dropped, so a trainer may send every expert or only this rank's.
+    ``place`` makes a sent tensor this rank's slice -- its TP part, padded and
+    ordered as the experts' own weights are.
+    """
+
+    def __init__(
+        self,
+        local: dict[int, int],
+        num_global: int,
+        rows: int,
+        cols: int,
+        sent: tuple[int, int],
+        place,
+        dtype=torch.bfloat16,
+    ) -> None:
+        nn.Module.__init__(self)
+        self.weight = nn.Parameter(
+            torch.zeros(len(local), rows, cols, dtype=dtype), requires_grad=False
+        )
+        self.local, self.num_global = dict(local), num_global
+        self.sent, self._place = tuple(sent), place
+
+    @property
+    def held(self) -> frozenset:
+        """The global ids whose factors make this one whole."""
+        return frozenset(self.local)
+
+    def refusal(self, shard_id, shape) -> str | None:
+        """Why expert ``shard_id``'s tensor of ``shape`` cannot be written here."""
+        if not isinstance(shard_id, int) or not 0 <= shard_id < self.num_global:
+            return f"expert {shard_id} of {self.num_global}"
+        if tuple(shape) != self.sent:
+            return (
+                f"expected a {self.sent} adapter tensor for expert {shard_id}, got "
+                f"{tuple(shape)}"
+            )
+        return None
+
+    def sync_weight(self, param_name: str, tensor: torch.Tensor, shard_id=None) -> bool:
+        why = (
+            f"takes 'weight', not {param_name!r}"
+            if param_name != "weight"
+            else self.refusal(shard_id, tensor.shape)
+        )
+        if why is not None:
+            raise ValueError(f"an expert's adapter factor {why}")
+        slot = self.local.get(shard_id)
+        if slot is not None:
+            self.weight.data[slot].copy_(self._place(tensor))
+        return True
+
+
+class AdapterActivity(nn.Module):
+    """Whether any of ``factors`` holds a nonzero value, as of the last weight
+    sync (``after_weight_update``). A layer whose adapters are all zero computes
+    what its base does, so it keeps the base's kernels. The path is chosen when a
+    graph is captured, so ``changed`` says the last sync moved it, which the
+    weight updater recaptures for."""
+
+    def __init__(self, factors, label: str) -> None:
+        super().__init__()
+        self._factors, self._label = list(factors), label
+        self.active = self.changed = False
+
+    def after_weight_update(self) -> None:
+        active = any(bool(f.weight.any()) for f in self._factors)
+        self.changed = active != self.active
+        if self.changed:
+            logger.info(
+                "%s: adapters %s",
+                self._label,
+                "now nonzero" if active else "all zero again",
+            )
+        self.active = active
+
+
+def interleave_rows(first: torch.Tensor, second: torch.Tensor, block: int):
+    """``first`` and ``second`` [rows, ...] alternating ``block`` rows at a time,
+    as a gate/up-interleaved MoE weight holds gate and up."""
+    rows = first.shape[0]
+    if second.shape != first.shape or rows % block:
+        raise ValueError(f"{rows} rows do not interleave in blocks of {block}")
+    pair = torch.stack(
+        (first.view(rows // block, block, -1), second.view(rows // block, block, -1)), 1
+    )
+    return pair.reshape(2 * rows, *first.shape[1:])
 
 
 def attach_lora(linear: nn.Module, lora_a: LoRAFactor, lora_b: LoRAFactor, scale):
