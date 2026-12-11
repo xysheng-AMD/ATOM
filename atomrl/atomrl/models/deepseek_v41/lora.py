@@ -229,6 +229,13 @@ def _segment_offsets(splits, device) -> Tensor | None:
     return ends.pin_memory().to(device, non_blocking=True)
 
 
+def _in_place(out: Tensor) -> bool:
+    """Whether a delta may go into `out` in place: not while autograd records `out` as a view a
+    custom Function returned (TE's grouped linear returns one), which it refuses to modify in place.
+    """
+    return not (torch.is_grad_enabled() and out.requires_grad and out._is_view())
+
+
 def _segment_mm(x: Tensor, w: Tensor, splits, offs: Tensor | None) -> Tensor:
     """Rows of `x` [n, k] in consecutive segments of `splits`, segment e times `w[e]` [k, m]: one
     grouped GEMM on the GPU, a loop over the segments elsewhere (the CPU and float64 reference).
@@ -248,8 +255,8 @@ class RoutedExpertLoRA(nn.Module):
     from the input ``linear_fc2`` takes, the activation already weighted by the routing.
 
     Each delta is one GEMM on the shared factor and one grouped GEMM over the experts' segments of
-    rows, written into the grouped linear's output in place; the scale goes on the [rows, rank]
-    product. The shared factors are replicated like any dense parameter; the stacked ones are
+    rows, written into the grouped linear's output in place where autograd allows it (not on the
+    view TE returns while it records); the scale goes on the [rows, rank] product. The shared factors are replicated like any dense parameter; the stacked ones are
     expert parameters (``allreduce`` as the experts' weights have it), reduced over the
     expert-data-parallel group. ``A``s are drawn as `LoRA` draws its ``A``, from a key holding the
     global expert index, so every replica of an expert starts alike.
@@ -298,15 +305,14 @@ class RoutedExpertLoRA(nn.Module):
     def _add_fc1(self, _module, args, out):
         x, splits = args[:2]
         u = (x @ self.fc1_lora_a.t()) * self.scale
-        out[0].add_(
-            _segment_mm(
-                u,
-                self.fc1_lora_b.transpose(1, 2),
-                splits,
-                _segment_offsets(splits, x.device),
-            )
+        delta = _segment_mm(
+            u,
+            self.fc1_lora_b.transpose(1, 2),
+            splits,
+            _segment_offsets(splits, x.device),
         )
-        return out
+        y = out[0].add_(delta) if _in_place(out[0]) else out[0] + delta
+        return (y, *out[1:])
 
     def _add_fc2(self, _module, args, out):
         h, splits = args[:2]
@@ -319,8 +325,12 @@ class RoutedExpertLoRA(nn.Module):
             )
             * self.scale
         )
-        out[0].addmm_(v, self.fc2_lora_b.t())
-        return out
+        y = (
+            out[0].addmm_(v, self.fc2_lora_b.t())
+            if _in_place(out[0])
+            else torch.addmm(out[0], v, self.fc2_lora_b.t())
+        )
+        return (y, *out[1:])
 
     def factors(self) -> list[tuple[str, Tensor]]:
         """(checkpoint name, tensor) of the shared factors and of each local expert's, named by

@@ -607,3 +607,53 @@ def test_routed_expert_deltas_go_into_the_grouped_linears_outputs_in_place():
             out = getattr(experts, name)(rows, splits)
             assert out[0] is base[name][0]
             assert not torch.equal(out[0], base[name][1])
+
+
+class _ViewOf(torch.autograd.Function):
+    """A grouped linear's output as TE's custom Function returns it: a view made inside the Function."""
+
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        return (x @ w.t()).reshape(-1).view(x.shape[0], -1)
+
+    @staticmethod
+    def backward(ctx, g):
+        x, w = ctx.saved_tensors
+        return g @ w, g.t() @ x
+
+
+class _GroupedView(_Grouped):
+    """One expert, its output the view `_ViewOf` returns."""
+
+    def forward(self, x, splits):
+        return _ViewOf.apply(x, self.weight0), None
+
+
+def test_routed_expert_deltas_train_through_a_grouped_linear_that_returns_a_view():
+    """TE's grouped linear returns its output as a view made inside a custom Function, which autograd
+    will not modify in place while it records: the deltas go in out of place there, with the same values.
+    """
+    stage = _stage()
+    experts, ad = stage.ffn.layer.experts, stage.ffn.layer.experts.lora
+    g = torch.Generator().manual_seed(8)
+    with torch.no_grad():
+        ad.fc1_lora_b.normal_(generator=g)
+        ad.fc2_lora_b.normal_(generator=g)
+    x, splits, probs = _routed_rows(splits=(9,))
+    x.requires_grad_(True)
+    want = experts(x, splits, probs)
+    grads = torch.autograd.grad(want.sum(), (x, ad.fc1_lora_b, ad.fc2_lora_b))
+    for name in ("linear_fc1", "linear_fc2"):
+        lin = getattr(experts, name)
+        view = _GroupedView(1, lin.weight0.shape[1], lin.weight0.shape[0])
+        view.weight0 = lin.weight0
+        view._forward_hooks = lin._forward_hooks
+        setattr(experts, name, view)
+
+    got = experts(x, splits, probs)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    for a, b in zip(
+        torch.autograd.grad(got.sum(), (x, ad.fc1_lora_b, ad.fc2_lora_b)), grads
+    ):
+        torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
