@@ -48,6 +48,18 @@ def frozen_parts(ec: dict) -> tuple[str, ...]:
     return FROZEN
 
 
+def trained_note(ec: dict, spec) -> str:
+    """What trains, as the startup line says it: with LoRA (`spec`) only the adapters, the base
+    frozen whatever the config says of the routed experts and the router."""
+    if spec is not None:
+        return "base frozen, adapters trained"
+    experts = "frozen" if ROUTED_EXPERTS in frozen_parts(ec) else "trained"
+    if not ec.get("dsv41_sync_routed_experts", True):
+        experts += " and left out of the weight sync"
+    router = "frozen" if ec.get("moe_router_freeze_gate") else "trained"
+    return f"routed experts {experts}, router {router}"
+
+
 def freeze_untrained(stage: torch.nn.Module, ec: dict) -> None:
     """Stop the gradient of every parameter `frozen_parts` names. Never turns one back on:
     Megatron freezes the router itself under ``moe_router_freeze_gate`` and asserts it stays.
@@ -422,10 +434,8 @@ def build_dsv41_model(engine, hf: dict, tfcfg) -> torch.nn.Module:
     print(
         f"MegatronNativeEngine[{engine._rank()}]: DeepSeek-V4.1 layers [{start}, {end}) of {cfg.n_layers}, "
         f"{report['loaded']} tensors loaded, {report['mapped']} engram tables mapped from {engine.model_name} | "
-        f"{held / 1e9:.2f}B params here, {trained / 1e9:.2f}B trained (routed experts "
-        f"{'trained' if ROUTED_EXPERTS not in frozen_parts(ec) else 'frozen'}"
-        f"{'' if ec.get('dsv41_sync_routed_experts', True) else ' and left out of the weight sync'}, router "
-        f"{'frozen' if ec.get('moe_router_freeze_gate') else 'trained'}) | ep={engine._ep} pp={pp} "
+        f"{held / 1e9:.2f}B params here, {trained / 1e9:.2f}B trained ({trained_note(ec, spec)}) "
+        f"| ep={engine._ep} pp={pp} "
         f"recompute={recompute_note} quant={quant} | LoRA {lora_note} | sparse-attention kv grad="
         + ("sorted (deterministic)" if ops.DETERMINISTIC_KV_GRAD else "atomic")
         + " | top-k ties "

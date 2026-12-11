@@ -134,6 +134,32 @@ def test_the_routed_experts_train_only_when_asked(full):
     assert trained == (experts | rest if full else rest)
 
 
+@pytest.mark.parametrize(
+    "ec,lora,want",
+    [
+        ({}, False, "routed experts frozen, router trained"),
+        (
+            {"dsv41_train_routed_experts": True, "moe_router_freeze_gate": True},
+            False,
+            "routed experts trained, router frozen",
+        ),
+        (
+            {"dsv41_train_routed_experts": True, "dsv41_sync_routed_experts": False},
+            False,
+            "routed experts trained and left out of the weight sync, router trained",
+        ),
+        ({}, True, "base frozen, adapters trained"),
+    ],
+)
+def test_the_startup_line_says_what_trains(ec, lora, want):
+    """With LoRA only the adapters train, whatever the config says of the routed experts and the
+    router; without, the routed experts train only when asked."""
+    from atomrl.models.deepseek_v41.lora import LoRASpec
+
+    spec = LoRASpec.from_config({"rank": 4}) if lora else None
+    assert dsv41.trained_note(ec, spec) == want
+
+
 def test_freezing_never_thaws_what_megatron_froze():
     stage = _stage_with_named_parts()
     router = dict(stage.named_parameters())["layers.0.ffn.layer.router.weight"]
