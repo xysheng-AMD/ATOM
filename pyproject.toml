@@ -124,6 +124,10 @@ atom_sglang = "atom.plugin.sglang.register:register_plugin"
 "atomrl/tests/unit/models/deepseek_v41/reference/engram.py" = ["ALL"]
 "atomrl/tests/unit/models/deepseek_v41/reference/image_processor.py" = ["ALL"]
 "atomrl/tests/unit/models/deepseek_v41/reference/vision.py" = ["ALL"]
+# aiter's FlyDSL MoE kernels and fused SiLU-and-mul quantize kernel with the
+# pre_act_hook routed-expert LoRA needs, copied unchanged apart from that hook so
+# the patch stays a diff against aiter; drop once aiter carries it.
+"atomrl/examples/DSv41RL/aiter_patch/*.py" = ["ALL"]
 
 [tool.black]
 # The same exemption, for the same reason: the ruff ignores above do not bind
@@ -174,4 +178,5 @@ force-exclude = '''
 | atom/entrypoints/grpc/atom_grpc_pb2(_grpc)?\.py$
 | atom/model_engine/zmq_protocol/engine_v1_pb2\.py$
 | atomrl/tests/unit/models/deepseek_v41/reference/(model|engram|image_processor|vision)\.py$
+| atomrl/examples/DSv41RL/aiter_patch/(moe_kernels|silu_and_mul_fq)\.py$
 '''

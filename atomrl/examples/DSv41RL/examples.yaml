@@ -13,8 +13,19 @@
 # run on the host: it starts a container of its own), and the DAPO-Math split under data/dsv41rl/
 # (`prepare`: prepare_data.py).
 #
-# References are step-1 values on the DAPO-Math split, from three runs (two with zero-advantage
-# rows skipped) on two pairs of nodes; the tolerances cover their spread.
+# Full-parameter references are step-1 values on the DAPO-Math split, from three runs (two with
+# zero-advantage rows skipped) on two pairs of nodes; the tolerances cover their spread.
+#
+# The LoRA examples (dsv41-flash-lora-*) run on one node from the release checkpoint
+# (models/DeepSeek-V4.1-Flash). Their smoke run is 7 steps and holds step 6 to the mean of three
+# runs: timing_s/step within 8% / 10%, the three runs' step 6 spanning 1% / 2.5% and steps 2-6
+# spanning 8% / 16%; mismatch/abs_diff within 5% (spread 0.5% / 2%); k3_kl and kl within 10x,
+# since a single step's k3 occasionally jumps 3-8x (0.0197 at the first example's step 7, 0.0476
+# at the second's step 4, 0.0153 at the first's step 6) while its median stays put, which leaves
+# the train/rollout gap to mismatch/abs_diff. Their full run is 25 steps with
+# the 128-problem held-out evaluation before step 1 and after step 25. Routed-expert LoRA in
+# ATOM needs aiter's FlyDSL MoE stage 1 to take pre_act_hook; for an aiter without it, ATOM
+# loads the copy in aiter_patch/ that ATOM_AITER_FLYDSL_MOE_KERNELS names.
 
 images:
   dsv41:
@@ -106,3 +117,91 @@ examples:
       timeout_min: 360
       stall_min: 30
       overrides: [algorithm.skip_zero_advantage=true]
+
+  # ---- LoRA, one node ----
+  - id: dsv41-flash-lora-routed-1node
+    aliases: ["L1"]
+    title: "DeepSeek-V4.1-Flash LoRA r32 on layers 20-39 incl. routed experts, verl #8403's DAPO, 8 GPUs, EP8 + two colocated ATOM TP4 replicas"
+    tier: t2
+    requires: &lora_requires
+      - models/DeepSeek-V4.1-Flash
+      - megatron_dsv4/megatron
+      - data/dsv41rl/dapo17k_train.parquet
+      - data/dsv41rl/dapo17k_heldout128.parquet
+    env: &lora_env
+      MODEL_PATH: "{data_root}/models/DeepSeek-V4.1-Flash"
+      VAL_FILE: "{data_root}/data/dsv41rl/dapo17k_heldout128.parquet"
+      ATOM_AITER_FLYDSL_MOE_KERNELS: "{ex_dir}/aiter_patch/moe_kernels.py"
+    notes: >-
+      210.6 s a step (steps 2-6, three runs), 1.50x verl #8403's 315.6 s on 2 x 4 GB200;
+      held-out accuracy 0.512 -> 0.675 in 25 steps.
+    smoke:
+      config: configs/dapo_dsv41_flash_lora_routed_1node.yaml
+      steps: 7
+      timeout_min: 90
+      stall_min: 40
+      checks:
+        step: 6
+        metrics:
+          # 208.6, 208.0, 206.4
+          - {name: timing_s/step, ref: 207.7, rtol: 0.08}
+          # 0.04475, 0.04454, 0.04465
+          - {name: mismatch/abs_diff, ref: 0.04465, rtol: 0.05}
+          # 0.00630, 0.00653, 0.00634
+          - {name: mismatch/k3_kl, ref: 0.00639, band: 10}
+          # 0.00545, 0.00565, 0.00550
+          - {name: rollout_corr/kl, ref: 0.00553, band: 10}
+          - {name: actor/entropy, info: true}
+    full:
+      config: configs/dapo_dsv41_flash_lora_routed_1node.yaml
+      steps: 25
+      timeout_min: 240
+      stall_min: 60
+      overrides: &val25 [val_before_train=true, val_steps=25]
+      checks:
+        step: 25
+        metrics:
+          # 0.6748 (from 0.5117)
+          - {name: val-core/acc/mean@8, min: 0.62}
+          - {name: timing_s/step, info: true}
+
+  - id: dsv41-flash-lora-routed-zeroadv-1node
+    aliases: ["L2"]
+    title: "As dsv41-flash-lora-routed-1node, rows without advantage left out of the log-prob and update passes"
+    tier: t2
+    requires: *lora_requires
+    env: *lora_env
+    notes: >-
+      algorithm.skip_zero_advantage=true; rollout_corr and k3 then cover the trained rows only.
+      117.5 s a step (steps 2-6, three runs), 2.69x verl #8403; held-out accuracy 0.515 -> 0.674
+      in 25 steps.
+    smoke:
+      config: configs/dapo_dsv41_flash_lora_routed_zeroadv_1node.yaml
+      steps: 7
+      timeout_min: 90
+      stall_min: 40
+      checks:
+        step: 6
+        metrics:
+          # 111.0, 108.3, 110.9
+          - {name: timing_s/step, ref: 110.1, rtol: 0.10}
+          # 0.0395, 0.03976, 0.0404
+          - {name: mismatch/abs_diff, ref: 0.03989, rtol: 0.05}
+          # 0.00525, 0.00538, 0.00608
+          - {name: mismatch/k3_kl, ref: 0.00557, band: 10}
+          # 0.00484, 0.00487, 0.00472
+          - {name: rollout_corr/kl, ref: 0.00481, band: 10}
+          - {name: zero_adv/skipped_rows, info: true}
+          - {name: actor/entropy, info: true}
+    full:
+      config: configs/dapo_dsv41_flash_lora_routed_zeroadv_1node.yaml
+      steps: 25
+      timeout_min: 240
+      stall_min: 60
+      overrides: *val25
+      checks:
+        step: 25
+        metrics:
+          # 0.6738 (from 0.5146)
+          - {name: val-core/acc/mean@8, min: 0.62}
+          - {name: timing_s/step, info: true}
