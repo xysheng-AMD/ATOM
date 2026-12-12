@@ -88,6 +88,10 @@ def atom_finish_reason(reason: Any) -> str | None:
     return reason
 
 
+# How often a generation waiting on ATOM asks whether the engine can still serve it.
+_ENGINE_POLL_S = 5.0
+
+
 def _routes(out: Any) -> dict[str, Any]:
     """An ATOM result's routed experts (``enable_return_routed_experts``), under the key the
     trainer's R3 reads: int16 ``[prompt + completion - 1, layers, top_k]``."""
@@ -404,7 +408,10 @@ class ATOMRayServer:
                 grouped_prompts, params, request_ids=request_ids
             )
 
-        outs = await asyncio.get_event_loop().run_in_executor(None, _generate_blocking)
+        outs = await self._while_engine_serves(
+            asyncio.get_event_loop().run_in_executor(None, _generate_blocking),
+            "generate_batch",
+        )
         self._log_kv_pressure()
         results: list[dict[str, Any]] = []
         expanded_prompts = [
@@ -452,6 +459,33 @@ class ATOMRayServer:
             list(prompt), num_generations, sampling_params
         )
 
+    def _engine_failure(self) -> str | None:
+        """Why the engine can serve no more, or None while it can (or cannot be asked)."""
+        mgr = getattr(self.engine, "core_mgr", None)
+        healthy = getattr(mgr, "is_healthy", None)
+        if healthy is None or not getattr(mgr, "engine_core_processes", None):
+            return None
+        if healthy():
+            return None
+        return "the ATOM engine lost its workers (EngineCoreMgr.is_healthy() is False)"
+
+    async def _while_engine_serves(self, awaitable: Any, what: str) -> Any:
+        """Await `awaitable`, a generation on the engine, while the engine can serve it. Once a
+        worker dies ATOM marks its core manager unhealthy, but the engine core process lives on
+        and a reader blocked on its output queue never wakes; this raises instead, so the run
+        fails rather than waiting for an outer timeout."""
+        task = asyncio.ensure_future(awaitable)
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_ENGINE_POLL_S)
+            if done:
+                return task.result()
+            why = self._engine_failure()
+            if why is not None:
+                task.cancel()
+                raise RuntimeError(
+                    f"ATOMRayServer[{self.replica_rank}]: {what} abandoned: {why}"
+                )
+
     def _group_pump(self) -> Any:
         """The engine's AtomGroupPump, started on first use."""
         if self._pump is None:
@@ -469,7 +503,10 @@ class ATOMRayServer:
     ) -> list[dict[str, Any]]:
         sp = self._build_sampling_params(sampling_params, prompt_length=len(prompt_ids))
         sp.n = num_generations
-        outs = await self._pump.submit(prompt_ids, sp, request_id or uuid4().hex)
+        outs = await self._while_engine_serves(
+            self._pump.submit(prompt_ids, sp, request_id or uuid4().hex),
+            "a generation",
+        )
         results = []
         for out in outs:
             logprobs = out.get("logprobs")
