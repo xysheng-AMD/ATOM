@@ -93,4 +93,7 @@ configs were measured with: `GPU_MAX_HW_QUEUES=4` (at 8, a colocated ATOM and th
 open more hardware queues a GPU than the scheduler maps, and the training kernels lose about 30%
 of their time), no prefill token graphs, and a 15-minute limit on ATOM's wake and sync calls. The
 full-parameter entries also set `ATOM_NATIVE_GROUP32_BF16=1` (ATOM's dense linears in BF16, for
-a BF16 rollout as Miles'); set it yourself when running `run_dsv41.sh` alone for them.
+a BF16 rollout as Miles'); set it yourself when running `run_dsv41.sh` alone for them. When the
+image's aiter predates ROCm/aiter#7499 (the 261209b image's does), the launcher also puts
+`aiter_shim/` on `PYTHONPATH`: its `usercustomize.py` gives aiter the
+`tensor_model_parallel_all_reduce_add` that ATOM's DeepSeek-V4.1 MoE calls.

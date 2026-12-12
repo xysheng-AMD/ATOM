@@ -16,6 +16,7 @@
 #   OPTSTATE_DIR   where full-parameter runs stream the routed experts' Adam moments: local NVMe
 #                  on every node, ~1.1 TB a node for the full model (configs say so where it applies)
 set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${RL_ROOT:?}"; : "${DATA_ROOT:?}"; : "${CONFIG:?set CONFIG to a config under examples/DSv41RL/configs}"
 STEPS="${STEPS:-80}"
 MODEL_PATH="${MODEL_PATH:-$DATA_ROOT/models/DeepSeek-V4.1-Flash-bf16experts}"
@@ -55,7 +56,13 @@ export HF_HOME="$DATA_ROOT/hf_home" ATOMRL_LOG_LEVEL=INFO
 export ATOM_TOKEN_GRAPH_SIZES="${ATOM_TOKEN_GRAPH_SIZES:-}"
 # A wake or a sync that has to wait for the driver gets 15 minutes before ATOM gives up on it.
 export ATOM_UTILITY_TIMEOUT_S="${ATOM_UTILITY_TIMEOUT_S:-900}"
-export PYTHONPATH="$MEGATRON_DSV4:$ATOMRL_DIR:$AITER_DIR:$ATOM_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$MEGATRON_DSV4:$ATOMRL_DIR:$ATOM_DIR:$AITER_DIR${PYTHONPATH:+:$PYTHONPATH}"
+# ATOM's DeepSeek-V4.1 MoE calls aiter's tensor_model_parallel_all_reduce_add, which an aiter older
+# than ROCm/aiter#7499 lacks (the 261209b image's): aiter_shim/usercustomize.py adds it then.
+_aiter_comm="$(python3 -c 'import importlib.util as u; s = u.find_spec("aiter"); print(s.submodule_search_locations[0] if s else "")' 2>/dev/null)/dist/communication_op.py"
+if ! grep -qs 'def tensor_model_parallel_all_reduce_add' "$_aiter_comm"; then
+  export PYTHONPATH="$HERE/aiter_shim:$PYTHONPATH"
+fi
 
 # Two nodes: one Ray cluster, started from here so every raylet (and so every Ray worker) carries
 # the environment above. RAY_ROLE=head|worker starts that node's raylet and exits; driver runs the
