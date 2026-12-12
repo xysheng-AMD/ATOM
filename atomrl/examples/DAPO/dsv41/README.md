@@ -3,7 +3,8 @@
 DeepSeek-V4.1-Flash trains on the native Megatron engine with the PyTorch model in
 `atomrl.models.deepseek_v41` (attention, compressor, indexer, hyper-connections, Engram) and
 Megatron-Core's expert-parallel MoE, which needs the DeepSeek-V4 patch to megatron-core
-0.16.0rc0 kept here:
+0.16.0rc0 kept here (the examples, how to run them and the measured results are in
+`../../DSv41RL/`):
 
 - `megatron/megatron_dsv4.patch`: the patch.
 - `megatron/build_megatron_dsv4.sh <dir>`: builds the patched Megatron-Core into `<dir>` once and

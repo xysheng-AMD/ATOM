@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# DeepSeek-V4.1-Flash RL examples. `bash examples/run.sh list` shows them; run one from the
+# checkout's root with the checkout's ATOM mounted, since the rollout needs its DeepSeek-V4.1
+# changes:
+#
+#   bash atomrl/examples/run.sh dsv41-flash-fullparam-2node --site <site> --atom-src "$PWD"
+#
+# Under the data root (README.md says how each is made): models/DeepSeek-V4.1-Flash-bf16experts
+# (tools/convert_bf16_experts.py), megatron_dsv4/ (../DAPO/dsv41/megatron/build_megatron_dsv4.sh,
+# run on the host: it starts a container of its own), and the DAPO-Math split under data/dsv41rl/
+# (`prepare`: prepare_data.py).
+#
+# References are step-1 values on the DAPO-Math split, from three runs (two with zero-advantage
+# rows skipped) on two pairs of nodes; the tolerances cover their spread.
+
+images:
+  dsv41:
+    ref: rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b
+    atomrl_mount: /opt/atomrl/ATOM/atomrl
+    atom_mount: /opt/atomrl/ATOM
+    env: {RL_ROOT: /opt/atomrl}
+
+defaults:
+  image: dsv41
+  command: bash {ex_dir}/run_dsv41.sh
+  prepare: >-
+    python3 {examples}/DAPO/tools/prepare_data.py --data-root {data_root} &&
+    python3 {ex_dir}/prepare_data.py --data-root {data_root}
+  status: unvalidated
+  env:
+    CONFIG: "{config}"
+
+examples:
+  - id: dsv41-flash-fullparam-2node
+    title: "DeepSeek-V4.1-Flash full-parameter GRPO, Miles' DSv4.1 recipe, 16 GPUs on two nodes, PP2 x EP8, colocated ATOM"
+    tier: t2
+    nodes: 2
+    needs: [rdma]
+    # ATOM dequantizes the release's FP8 dense linears to BF16 at load: a BF16 rollout, as Miles'.
+    env: &fullparam_env {ATOM_NATIVE_GROUP32_BF16: "1"}
+    requires: &fullparam_requires
+      - models/DeepSeek-V4.1-Flash-bf16experts
+      - megatron_dsv4/megatron
+      - data/dsv41rl/dapo17k_train.parquet
+      - data/dsv41rl/dapo17k_heldout256.parquet
+    notes: >-
+      Each node needs ~2.3 TB of host memory (the routed experts' fp32 master, 1.09 TB, is pinned
+      there, and the trainer's parameters, 0.61 TB, are parked there during the rollout) and
+      ~1.1 TB of local NVMe at OPTSTATE_DIR for the experts' BF16 moments (set it in the site's
+      env and mounts; the default, <data_root>/optstate, is only right on local NVMe). 161 s a step over 80 steps; ~153 s with zero-advantage rows skipped.
+    smoke:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 10
+      timeout_min: 90
+      stall_min: 30
+      env: {VAL_FILE: ""}
+      overrides: [val_before_train=false, val_steps=0]
+      checks:
+        last_step: true
+        metrics:
+          # 0.118, 0.126, 0.138
+          - {name: grad_norm, ref: 0.127, band: 2}
+          # 0.00161, 0.00163, 0.00167
+          - {name: mismatch/k3_kl, ref: 0.00164, rtol: 0.5}
+          # 0.319, 0.323, 0.326
+          - {name: entropy, ref: 0.323, rtol: 0.25}
+    full:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 80
+      timeout_min: 360
+      stall_min: 30
+
+  - id: dsv41-flash-fullparam-zeroadv-2node
+    title: "As dsv41-flash-fullparam-2node, rows without advantage left out of the log-prob and update passes"
+    tier: t2
+    nodes: 2
+    needs: [rdma]
+    env: *fullparam_env
+    requires: *fullparam_requires
+    notes: >-
+      The same as dsv41-flash-fullparam-2node with algorithm.skip_zero_advantage=true: a GRPO
+      group whose responses all score the same has zero advantage, so with no KL term its rows
+      give no gradient and are not forwarded. ~74% of the rows at the start; ~153 s a step.
+    smoke:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 10
+      timeout_min: 90
+      stall_min: 30
+      env: {VAL_FILE: ""}
+      overrides: [val_before_train=false, val_steps=0, algorithm.skip_zero_advantage=true]
+      checks:
+        last_step: true
+        metrics:
+          # 0.104, 0.122 (the rows that train only)
+          - {name: grad_norm, ref: 0.113, band: 2}
+          # 0.00176, 0.00178
+          - {name: mismatch/k3_kl, ref: 0.00177, rtol: 0.5}
+          - {name: zero_adv/skipped_rows, info: true}
+          - {name: entropy, info: true}
+    full:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 80
+      timeout_min: 360
+      stall_min: 30
+      overrides: [algorithm.skip_zero_advantage=true]
