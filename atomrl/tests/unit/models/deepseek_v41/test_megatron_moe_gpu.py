@@ -10,13 +10,41 @@ import socket
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="builds Megatron's MoE on a GPU"
-)
+
+def _dsv4_megatron_missing() -> str | None:
+    """Why this process has no Megatron-Core with the DeepSeek-V4 patch
+    (examples/DAPO/dsv41/megatron), or None. Another test's stand-in for megatron in
+    ``sys.modules`` counts as none."""
+    try:
+        from megatron.core import parallel_state
+        from megatron.core.transformer.transformer_config import TransformerConfig
+    except ImportError as e:
+        return f"no megatron-core: {e}"
+    if not hasattr(parallel_state, "initialize_model_parallel"):
+        return "megatron.core here is another test's stand-in"
+    if "activation_func_clamp_shared_expert" not in getattr(
+        TransformerConfig, "__dataclass_fields__", {}
+    ):
+        return "megatron-core without the DeepSeek-V4 patch"
+    return None
+
+
+pytestmark = [
+    pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="builds Megatron's MoE on a GPU"
+    ),
+    pytest.mark.skipif(
+        _dsv4_megatron_missing() is not None,
+        reason=f"needs DeepSeek-V4's Megatron-Core ({_dsv4_megatron_missing()})",
+    ),
+]
 
 
 @pytest.fixture(scope="module")
 def one_rank():
+    missing = _dsv4_megatron_missing()
+    if missing is not None:
+        pytest.skip(f"needs DeepSeek-V4's Megatron-Core ({missing})")
     import torch.distributed as dist
     from megatron.core import parallel_state as mpu
     from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
