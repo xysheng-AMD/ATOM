@@ -1848,11 +1848,12 @@ class _Scheduler:
         self.steps += increment
 
 
-def _zero_advantage_update(monkeypatch, skip, pad_to):
+def _zero_advantage_update(monkeypatch, skip, pad_to, seen=None, finalize=None):
     """One `_pp_update_policy` of three rows, none with advantage, after an AdamW step that left
     momentum. With `skip` the rows leave the update, and the EP lockstep pads the rank to
-    `pad_to` microbatches of no row (0: no peer has any). Returns the parameter, its optimizer
-    state, the scheduler's steps and the metrics."""
+    `pad_to` microbatches of no row (0: no peer has any). `seen` collects the microbatches the
+    model runs; `finalize` stands for Megatron's gradient finalize. Returns the parameter, its
+    optimizer state, the scheduler's steps and the metrics."""
     w = torch.nn.Parameter(
         torch.tensor([[0.1, -0.2], [0.3, 0.0], [-0.4, 0.2]], dtype=torch.float64)
     )
@@ -1883,7 +1884,7 @@ def _zero_advantage_update(monkeypatch, skip, pad_to):
 
     engine = object.__new__(MegatronNativeEngine)
     engine.engine_config = {}
-    engine._tfcfg = SimpleNamespace(finalize_model_grads_func=None)
+    engine._tfcfg = SimpleNamespace(finalize_model_grads_func=finalize)
     engine._pp, engine._cp, engine._ep = 1, 1, 1
     engine._is_moe, engine._is_last_stage = False, True
     engine._r3_enabled, engine._r3_store = False, None
@@ -1904,10 +1905,13 @@ def _zero_advantage_update(monkeypatch, skip, pad_to):
     engine._pad_mbs_for_ep = lambda mbs: mbs + [
         engine._dummy_microbatch() for _ in range(pad_to - len(mbs))
     ]
-    engine._pp_forward_model = lambda model, mb: (
-        w * 1.0,
-        [r[0] for r in mb["rows"]],
-    )
+
+    def forward_model(model, mb):
+        if seen is not None:
+            seen.append(mb)
+        return w * 1.0, [r[0] for r in mb["rows"]]
+
+    engine._pp_forward_model = forward_model
     engine._cp_row_logprob_entropy = lambda logits, ids, row, **_: (
         w[row] - 1.0,
         None,
@@ -1964,3 +1968,27 @@ def test_a_rank_without_rows_to_train_steps_the_optimizer_as_without_the_skip(
     for key in ("exp_avg", "exp_avg_sq", "step"):
         assert torch.equal(state_skip[key], state_full[key]), key
     assert int(state_skip["step"]) == 2 and steps_skip == steps_full == 1
+
+
+def test_with_no_row_on_any_rank_no_microbatch_runs_and_the_optimizer_still_steps(
+    monkeypatch,
+) -> None:
+    """When skip_zero_advantage leaves the whole batch out on every rank, no microbatch reaches
+    the model: fillers alone route too few tokens to give every expert group one, and TE's
+    Triton grouped GEMM refuses an empty group (`M must be positive`, a full-parameter run's
+    step 48). The zeroed gradient is finalized once and the optimizer steps on it as without
+    the skip."""
+    w_full, state_full, steps_full, _ = _zero_advantage_update(
+        monkeypatch, skip=False, pad_to=0
+    )
+    seen, finalized = [], []
+    w_skip, state_skip, steps_skip, metrics = _zero_advantage_update(
+        monkeypatch, skip=True, pad_to=0, seen=seen, finalize=finalized.append
+    )
+
+    assert seen == [] and len(finalized) == 1
+    assert metrics["zero_adv/skipped_rows"] == 3.0 and metrics["grad_norm"] == 0.0
+    assert torch.equal(w_skip, w_full)
+    for key in ("exp_avg", "exp_avg_sq", "step"):
+        assert torch.equal(state_skip[key], state_full[key]), key
+    assert steps_skip == steps_full == 1

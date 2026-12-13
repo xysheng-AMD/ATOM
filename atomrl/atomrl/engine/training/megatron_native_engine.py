@@ -2207,6 +2207,15 @@ class MegatronNativeEngine(MegatronBaseEngine):
         return mbs
 
     @staticmethod
+    def _any_rank_has_rows(rows) -> bool:
+        """Whether any rank of the job has a row to train in this update."""
+        if not dist.is_initialized():
+            return bool(rows)
+        n = torch.tensor([len(rows)], device=torch.cuda.current_device())
+        dist.all_reduce(n, op=dist.ReduceOp.MAX)
+        return bool(n.item())
+
+    @staticmethod
     def _dummy_microbatch() -> dict:
         """A microbatch of no row: two filler tokens, whose loss and gradient are zero."""
         return {
@@ -2491,12 +2500,16 @@ class MegatronNativeEngine(MegatronBaseEngine):
         mbs = self._build_microbatches(seqs, rows)
         # MoE: lockstep the microbatch count across the EP group (all-to-all).
         mbs = self._pad_mbs_for_ep(mbs)
-        # A rank with no row to train -- every rank, when skip_zero_advantage leaves the whole
-        # batch out -- runs one microbatch of no row, so the gradient reduce and the optimizer
-        # step (its moments, weight decay, step count and schedule) go as without the skip.
+        # A rank with no row to train while others have some runs microbatches of no row, so
+        # the gradient reduce and the optimizer step go as without the skip.
         if not mbs:
             mbs = [self._dummy_microbatch()]
         num_mb = len(mbs)
+        # When no rank has a row -- skip_zero_advantage left the whole batch out -- no microbatch
+        # runs: the gradient is zero, and fillers alone route too few tokens to give every
+        # expert group one, which TE's Triton grouped GEMM refuses. The zeroed gradient is still
+        # reduced and the optimizer steps on it (moments, weight decay, step count, schedule).
+        no_rank_trains = not self._any_rank_has_rows(rows)
 
         self.module.train()
         self._zero_grad_buffer()
@@ -2510,6 +2523,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             or num_mb
         )
         schedules = [mbs[i : i + per_schedule] for i in range(0, num_mb, per_schedule)]
+        if no_rank_trains:
+            schedules = []
         in_schedule = [0]
 
         def forward_step(di, model, *args, **kwargs):
@@ -2622,6 +2637,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 self._r3_batch_routes = None
                 self._r3_append = False
 
+        if no_rank_trains and self._tfcfg.finalize_model_grads_func is not None:
+            self._tfcfg.finalize_model_grads_func([self._ddp])
         _mem_diag_end("update")
         self._nan_scan(losses)
         if getattr(self, "_empty_cache_between_passes", False):
