@@ -50,7 +50,8 @@ Settings are the ones in the example configurations
 | tensor / expert parallel | `atom_cfg.tensor_parallel_size` 4, `engine_kwargs.enable_expert_parallel` true (2 replicas on 8 GPUs) | `atom_cfg.tensor_parallel_size` 8, `atom_cfg.expert_parallel_size` 8 (one engine per node) |
 | `vllm_cfg.max_num_seqs` | 512 (each replica takes its whole batch at once) | 64 |
 | `atom_cfg.gpu_memory_utilization` | 0.86 (0.85 runs out of KV with the routed adapters; 0.90 without expert parallel) | 0.556 with the KV cache resident |
-| `engine_kwargs.allocate_weights_on_sync`, `engine_kwargs.sleep_keeps_kv_cache` | — | true, true |
+| `engine_kwargs.sleep_keeps_kv_cache` | true (releasing the KV pool in a sleep left training steps hung on one rank) | true |
+| `engine_kwargs.allocate_weights_on_sync` | — | true |
 | `engine_kwargs.lora_config` | rank 32, alpha 32, same targets as training | — |
 | KV | `kv_cache_dtype` bf16, `index_cache_dtype` fp8, block 16, no prefix caching | same |
 | sleep | `sleep_keeps_weights: true` | `sleep_keeps_weights: false` (no host copy; every weight comes back through the sync); `engine_kwargs.sleep_keep_params: ["attn.indexer.", "ffn.gate.", "vision.", "aligner.", "image_"]` stay (never synced); about 7.2 GiB per GPU stays on the device while asleep |
