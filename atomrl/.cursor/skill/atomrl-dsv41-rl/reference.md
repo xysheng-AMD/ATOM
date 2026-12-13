@@ -50,7 +50,7 @@ Settings are the ones in the example configurations
 | tensor / expert parallel | `atom_cfg.tensor_parallel_size` 4, `engine_kwargs.enable_expert_parallel` true (2 replicas on 8 GPUs) | `atom_cfg.tensor_parallel_size` 8, `atom_cfg.expert_parallel_size` 8 (one engine per node) |
 | `vllm_cfg.max_num_seqs` | 512 (each replica takes its whole batch at once) | 64 |
 | `atom_cfg.gpu_memory_utilization` | 0.86 (0.85 runs out of KV with the routed adapters; 0.90 without expert parallel) | 0.556 with the KV cache resident |
-| `engine_kwargs.sleep_keeps_kv_cache` | true (releasing the KV pool in a sleep left training steps hung in the first MoE layer) | true |
+| `engine_kwargs.sleep_keeps_kv_cache` | true (the pool kept; the few runs that stopped at the first old-policy forward had all released it) | true |
 | `engine_kwargs.allocate_weights_on_sync` | — | true |
 | `engine_kwargs.lora_config` | rank 32, alpha 32, same targets as training | — |
 | KV | `kv_cache_dtype` bf16, `index_cache_dtype` fp8, block 16, no prefix caching | same |
@@ -108,7 +108,7 @@ Settings are the ones in the example configurations
 | One node re-captures much slower than the other | Host memory pressure: the model files sit in the page cache | Evict them after loading |
 | Single-node LoRA without sleep fails with RCCL out of resources | Not enough memory for both | Sleep ATOM between phases |
 | Trainer OOM after turning on expert parallel in ATOM | ATOM turned the freed weight memory into KV, which stays during training | Lower `gpu_memory_utilization`; count the per-slot state pool |
-| A colocated run hangs at the first old-policy forward: the training ranks stop in a device synchronize inside the first MoE layer, its expert-parallel all-to-all never completes, no GPU runs a kernel | ATOM's sleep released the KV pool (4 of 19 runs hung); the cause looks to be in the driver or runtime | `engine_kwargs.sleep_keeps_kv_cache: true` (about 5 GB a GPU; 12 of 12 runs went through) |
+| A colocated run stops at the first old-policy forward: the training ranks stop in a device synchronize inside the first MoE layer, its expert-parallel all-to-all never completes, no GPU runs a kernel | Unknown; 4 of 54 runs, 3 of them in a row on one node right after another 8-node job ended there; all 4 had released the KV pool, the 15 runs that kept it went through, too few to tell apart | Keep `engine_kwargs.sleep_keeps_kv_cache: true` (about 5 GB a GPU); stop the run and start it again |
 | Importance weights wrong at temperature ≠ 1 | Rollout scored sampled tokens at temperature 1, the trainer at the sampling temperature | Score at the sampling temperature on both sides |
 | Two identical training forwards differ | `topk` ties are non-deterministic in this torch | Break ties by the smaller index |
 | `torch.compile` fails | Inductor calls `nvcc` (permission) and emits `libdevice.fma`, missing in this Triton | Use hand-written Triton kernels |

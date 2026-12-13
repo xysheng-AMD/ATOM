@@ -296,11 +296,14 @@ switches, correctness checks and known failures for these runs.
 
 ## Failures and fixes
 
-- **A colocated run hangs at the first old-policy forward.** All three configs keep ATOM's KV
-  pool through its sleep (`engine_kwargs.sleep_keeps_kv_cache: true`, about 5 GB more a GPU).
-  With the pool released at each sleep, 4 of 19 runs stopped there: the training ranks stopped in
-  a device synchronize inside the first MoE layer while its expert-parallel all-to-all never
-  completed, and no GPU was running a kernel. With the pool kept, 12 of 12 runs went through. The cause looks to be in the driver or runtime.
+- **A colocated run occasionally stops at the first old-policy forward.** The training ranks stop
+  in a device synchronize inside the first MoE layer while its expert-parallel all-to-all never
+  completes, and no GPU runs a kernel. It was seen in 4 of 54 runs: three in a row on one node
+  right after another 8-node job ended there, and one in the other 51. The cause is not known. All
+  four had ATOM's sleep release the KV pool, and the 15 runs that kept it all went through, but at
+  this rate the two cannot be told apart. All three configs keep the pool
+  (`engine_kwargs.sleep_keeps_kv_cache: true`, about 5 GB more a GPU), as the full-parameter config
+  always has. A run that stops this way can be stopped and started again.
 
 ## Differences from verl and Miles
 
