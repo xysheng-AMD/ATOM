@@ -25,7 +25,9 @@
 # since a single step's k3 occasionally jumps 3-8x (0.0197 at the first example's step 7, 0.0476
 # at the second's step 4, 0.0153 at the first's step 6) while its median stays put, which leaves
 # the train/rollout gap to mismatch/abs_diff. Their full run is 25 steps with
-# the 128-problem held-out evaluation before step 1 and after step 25. Routed-expert LoRA in
+# the 128-problem held-out evaluation before step 1 and after step 25. Both smokes passed through
+# run.sh on one node at a166bdb9a (2026-12-13), 208.9 / 208.5 s and 117.9 / 117.8 s a step (two
+# runs each, means of steps 2-6). Routed-expert LoRA in
 # ATOM needs aiter's FlyDSL MoE stage 1 to take pre_act_hook; for an aiter without it, ATOM
 # loads the copy in aiter_patch/ that ATOM_AITER_FLYDSL_MOE_KERNELS names.
 
@@ -127,6 +129,7 @@ examples:
     aliases: ["L1"]
     title: "DeepSeek-V4.1-Flash LoRA r32 on layers 20-39 incl. routed experts, verl #8403's DAPO, 8 GPUs, EP8 + two colocated ATOM TP4 replicas"
     tier: t2
+    status: validated
     requires: &lora_requires
       - models/DeepSeek-V4.1-Flash
       - megatron_dsv4/megatron
@@ -173,6 +176,7 @@ examples:
     aliases: ["L2"]
     title: "As dsv41-flash-lora-routed-1node, rows without advantage left out of the log-prob and update passes"
     tier: t2
+    status: validated
     requires: *lora_requires
     env: *lora_env
     notes: >-
