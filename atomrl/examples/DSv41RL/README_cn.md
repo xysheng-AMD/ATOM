@@ -202,6 +202,12 @@ skill `atomrl-dsv41-rl`（`atomrl/.claude/skills/atomrl-dsv41-rl/`）讲这些�
 - 留出集准确率：每步训练前在固定题集上采样评测，每题多个样本取平均。
 - 训推差：k1、k3、|Δ| 的定义见上；只训练有梯度的样本、old-policy 也跳过时，只统计被训练的行。
 
+## 故障与对策
+
+- **同卡运行卡在第一个 old-policy 前向。** 三份配置都让 ATOM 睡眠时保留 KV 池（`engine_kwargs.sleep_keeps_kv_cache:
+  true`，每卡多占约 5 GB）。每次睡眠都释放 KV 池时，19 次运行有 4 次卡在这里：一个训练 rank 的 GPU 上没有任何工作，其余
+  rank 在 MoE all-to-all 里等它。保留 KV 池以后，12 次全部跑过。根因看起来在驱动或运行时。
+
 ## 和对方的差别
 
 - LoRA：verl 训推逐位一致，MI355X 侧不是；生成端 verl 用 vLLM 的两个 DEP4 副本、并发 64，MI355X 侧用 ATOM 的两个 TP4 副本、每副本专家并行 4、并发 512；训练端 verl 用 FP4 / FP8 算子，MI355X 侧用 BF16 底座。

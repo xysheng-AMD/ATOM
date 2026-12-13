@@ -108,6 +108,7 @@ Settings are the ones in the example configurations
 | One node re-captures much slower than the other | Host memory pressure: the model files sit in the page cache | Evict them after loading |
 | Single-node LoRA without sleep fails with RCCL out of resources | Not enough memory for both | Sleep ATOM between phases |
 | Trainer OOM after turning on expert parallel in ATOM | ATOM turned the freed weight memory into KV, which stays during training | Lower `gpu_memory_utilization`; count the per-slot state pool |
+| A colocated run hangs at the first old-policy forward: one training rank's GPU runs nothing, the others wait in the MoE all-to-all | ATOM's sleep released the KV pool (4 of 19 runs hung); the cause looks to be in the driver or runtime | `engine_kwargs.sleep_keeps_kv_cache: true` (about 5 GB a GPU; 12 of 12 runs went through) |
 | Importance weights wrong at temperature ≠ 1 | Rollout scored sampled tokens at temperature 1, the trainer at the sampling temperature | Score at the sampling temperature on both sides |
 | Two identical training forwards differ | `topk` ties are non-deterministic in this torch | Break ties by the smaller index |
 | `torch.compile` fails | Inductor calls `nvcc` (permission) and emits `libdevice.fma`, missing in this Triton | Use hand-written Triton kernels |

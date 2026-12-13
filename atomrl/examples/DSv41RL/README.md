@@ -294,6 +294,14 @@ switches, correctness checks and known failures for these runs.
 - Train-inference mismatch: k1, k3 and |Δ| as defined above; with zero-advantage rows skipped
   they cover the trained rows only.
 
+## Failures and fixes
+
+- **A colocated run hangs at the first old-policy forward.** All three configs keep ATOM's KV
+  pool through its sleep (`engine_kwargs.sleep_keeps_kv_cache: true`, about 5 GB more a GPU).
+  With the pool released at each sleep, 4 of 19 runs stopped there: one training rank's GPU ran
+  nothing while the other ranks waited in the MoE all-to-all. With the pool kept, 12 of 12 runs
+  went through. The cause looks to be in the driver or runtime.
+
 ## Differences from verl and Miles
 
 - LoRA: verl's rollout and training log-probs are bit-identical, these are not; verl's rollout
