@@ -205,8 +205,8 @@ skill `atomrl-dsv41-rl`（`atomrl/.claude/skills/atomrl-dsv41-rl/`）讲这些�
 ## 故障与对策
 
 - **同卡运行卡在第一个 old-policy 前向。** 三份配置都让 ATOM 睡眠时保留 KV 池（`engine_kwargs.sleep_keeps_kv_cache:
-  true`，每卡多占约 5 GB）。每次睡眠都释放 KV 池时，19 次运行有 4 次卡在这里：一个训练 rank 的 GPU 上没有任何工作，其余
-  rank 在 MoE all-to-all 里等它。保留 KV 池以后，12 次全部跑过。根因看起来在驱动或运行时。
+  true`，每卡多占约 5 GB）。每次睡眠都释放 KV 池时，19 次运行有 4 次卡在这里：训练 rank 都停在第一个 MoE 层里的设备同步上，
+  专家并行的 all-to-all 一直没有完成，所有 GPU 上都没有 kernel 在跑。保留 KV 池以后，12 次全部跑过。根因看起来在驱动或运行时。
 
 ## 和对方的差别
 
