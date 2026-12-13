@@ -14,7 +14,9 @@
 # (`prepare`: prepare_data.py).
 #
 # Full-parameter references are step-1 values on the DAPO-Math split, from three runs (two with
-# zero-advantage rows skipped) on two pairs of nodes; the tolerances cover their spread.
+# zero-advantage rows skipped) on two pairs of nodes; the tolerances cover their spread. Both smokes
+# passed through run.sh on two nodes at f25383a9a (2026-12-13), 144.9 s and 135.4 s a step
+# (medians of steps 3-10).
 #
 # The LoRA examples (dsv41-flash-lora-*) run on one node from the release checkpoint
 # (models/DeepSeek-V4.1-Flash). Their smoke run is 7 steps and holds step 6 to the mean of three
@@ -48,6 +50,7 @@ examples:
   - id: dsv41-flash-fullparam-2node
     title: "DeepSeek-V4.1-Flash full-parameter GRPO, Miles' DSv4.1 recipe, 16 GPUs on two nodes, PP2 x EP8, colocated ATOM"
     tier: t2
+    status: validated
     nodes: 2
     needs: [rdma]
     # ATOM dequantizes the release's FP8 dense linears to BF16 at load: a BF16 rollout, as Miles'.
@@ -87,6 +90,7 @@ examples:
   - id: dsv41-flash-fullparam-zeroadv-2node
     title: "As dsv41-flash-fullparam-2node, rows without advantage left out of the log-prob and update passes"
     tier: t2
+    status: validated
     nodes: 2
     needs: [rdma]
     env: *fullparam_env
