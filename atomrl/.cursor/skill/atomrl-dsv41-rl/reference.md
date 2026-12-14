@@ -41,7 +41,7 @@ Settings are the ones in the example configurations
 | `moe.r3` (top level) | — | `enabled: true`, `replay_mode: hard_assignment` (the trainer asks ATOM to return routed experts) | routing replay; on a small model the train-inference KL dropped 0.39 → 0.07 |
 | `deterministic_mode` | — | true (as Miles) | |
 | `dsv41_quant_points` | `attn_out_fp8: true`, the others false | same | training-side fake quantization points |
-| `algorithm.skip_zero_advantage` | optional row | optional row | covers both the update and the old-policy pass; LoRA 210.6 → 117.5 s; denominator stays the full batch; rejected with a KL or entropy term |
+| `algorithm.skip_zero_advantage` | optional row | optional row | covers both the update and the old-policy pass; LoRA 203.0 → 118.6 s, full-parameter 140.6 → 125.8 s; denominator stays the full batch; training accuracy stays within the run-to-run spread (four 40-step runs each way: −0.005 ± 0.013); `actor/entropy` then covers the trained rows only; rejected with a KL or entropy term |
 | `algorithm.score_zero_advantage_rows` | false | false | true adds a forward to score π_old on every row, so mismatch metrics cover the whole batch again |
 
 **ATOM** (under `policy.generation.`)
@@ -68,12 +68,12 @@ Settings are the ones in the example configurations
 ## Reading A Step
 
 - Colocated step = generation + old-policy log-prob + update + weight sync, in series.
-- LoRA (210.6 s): 63.0 / 45.0 / 92.6 / 9.9 s. Generation is latency-bound: each
+- LoRA (203.0 s): 62.7 / 39.8 / 90.5 / 9.4 s. Generation is latency-bound: each
   decode step is about 27 ms and barely changes with batch size; the truncated half
   of the responses runs all 2,048 steps together.
-- Full-parameter (161.0 s): 33.2 / 6.7 / 69.7 / 53.0 s. The update includes about
-  47 s of streamed Adam waiting on NVMe; the sync is the zero-copy transfer plus waking
-  ATOM. GPU compute is a small part: about 2 PFLOP per GPU per step, under 1 s at
+- Full-parameter (140.6 s): 32.4 / 5.4 / 69.0 / 33.7 s. The update includes about
+  47 s of streamed Adam, 36 s of it waiting on NVMe; the sync is the zero-copy transfer
+  (28.6 s), parking the trainer's parameters (2 s) and waking ATOM's KV cache (3 s). GPU compute is a small part: about 2 PFLOP per GPU per step, under 1 s at
   BF16 peak.
 - Profiles: concurrent streams overlap; TE runs grouped expert GEMMs on four streams,
   so summing kernel times overstates them about 3x. Use GPU occupancy over time.
@@ -113,7 +113,6 @@ Settings are the ones in the example configurations
 | Importance weights wrong at temperature ≠ 1 | Rollout scored sampled tokens at temperature 1, the trainer at the sampling temperature | Score at the sampling temperature on both sides |
 | Two identical training forwards differ | `topk` ties are non-deterministic in this torch | Break ties by the smaller index |
 | `torch.compile` fails | Inductor calls `nvcc` (permission) and emits `libdevice.fma`, missing in this Triton | Use hand-written Triton kernels |
-| Occasional hang in the first log-prob all-to-all (about 2 in 15 runs) | Not found | Stall watchdog and rerun |
 | Loss doubles after a kernel swap in one pass | Old-policy and update passes on different kernels | Keep both passes on the same kernels |
 | Routed-expert LoRA refused or wrong in ATOM | aiter's FlyDSL MoE stage 1 lacks the `pre_act_hook` the LoRA delta needs | Point `ATOM_AITER_FLYDSL_MOE_KERNELS` at the example's `aiter_patch/moe_kernels.py` |
 | Routed-expert adapter values wrong with expert parallel off | aiter `silu_and_mul_fq` does not pad the scale span to 8 columns (TP4 intermediate width 640) | Keep expert parallel on, or apply the example's `aiter_patch/silu_and_mul_fq.py` |
@@ -152,8 +151,8 @@ Settings are the ones in the example configurations
 
 | Row | Hardware | Step | Against | Convergence |
 |---|---|---|---|---|
-| LoRA, same work as verl (with routed-expert LoRA) | 8 x MI355X | 210.6 s (25-step mean 206.3 s) | verl #8403 315.6 s on 8 x GB200: 1.50x (1.53x) | validation 51.2 → 67.5% in 25 steps; verl 49.2 → 68.9% |
-| LoRA, rows with gradient only | 8 x MI355X | 117.5 s (119.0 s) | 2.69x (2.65x) | 51.5 → 67.4% |
-| Full-parameter | 16 x MI355X | 161.0 s (median, 80 steps) | Miles 672 s on 16 x GB300: about 4.2x | validation 0.50 → 0.77 in 80 steps |
-| Full-parameter, rows with gradient only | 16 x MI355X | about 153 s | about 4.4x | 0.49 → 0.76 |
-| Full-parameter, optimizer fully on NVMe and eager rollout | 16 x MI355X | 420.0 s | 1.6x | — |
+| LoRA, same work as verl (with routed-expert LoRA) | 8 x MI355X | 203.0 s (25-step mean 206.4 s), median of three runs | verl #8403 315.6 s on 8 x GB200: 1.55x (1.53x) | validation 50.5 → 67.6% in 25 steps; verl 49.2 → 68.9% |
+| LoRA, rows with gradient only | 8 x MI355X | 118.6 s (124.4 s), median of three runs | 2.66x (2.54x) | 50.6 → 67.9% |
+| Full-parameter | 16 x MI355X | 140.6 s (median, 80 steps) | Miles 672 s on 16 x GB300: about 4.8x | validation 0.49 → 0.80 in 80 steps |
+| Full-parameter, rows with gradient only | 16 x MI355X | 125.8 s (median, 80 steps) | about 5.3x | 0.49 → 0.78 |
+| Full-parameter, optimizer fully on NVMe and eager rollout (earlier configuration) | 16 x MI355X | 420.0 s | 1.6x | — |

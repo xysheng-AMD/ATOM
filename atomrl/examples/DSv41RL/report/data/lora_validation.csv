@@ -5,13 +5,13 @@ verl8403,verl #8403 (8x GB200),yes,10,0.5381,https://github.com/verl-project/ver
 verl8403,verl #8403 (8x GB200),yes,15,0.5869,https://github.com/verl-project/verl/pull/8403
 verl8403,verl #8403 (8x GB200),yes,20,0.6436,https://github.com/verl-project/verl/pull/8403
 verl8403,verl #8403 (8x GB200),yes,25,0.6885,https://github.com/verl-project/verl/pull/8403
-t-rlrefv-050,MI355X same workload as verl,yes,0,0.5117,t-rlrefv-050
-t-rlrefv-050,MI355X same workload as verl,yes,25,0.6748,t-rlrefv-050
-t-rlorav-087,MI355X train only rows with gradient,yes,0,0.5146,t-rlorav-087
-t-rlorav-087,MI355X train only rows with gradient,yes,25,0.6738,t-rlorav-087
-lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA),no,0,0.4971,lora-v8403-native-t073e-087
-lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA),no,5,0.5039,lora-v8403-native-t073e-087
-lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA),no,10,0.5361,lora-v8403-native-t073e-087
-lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA),no,15,0.5732,lora-v8403-native-t073e-087
-lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA),no,20,0.6152,lora-v8403-native-t073e-087
-lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA),no,25,0.6777,lora-v8403-native-t073e-087
+l1-median3,MI355X same workload as verl (median of 3 runs),yes,0,0.5049,f-lora-l1-051 f-lora-l1-068 f-lora3-l1-051
+l1-median3,MI355X same workload as verl (median of 3 runs),yes,25,0.6758,f-lora-l1-051 f-lora-l1-068 f-lora3-l1-051
+l2-median3,MI355X train only rows with gradient (median of 3 runs),yes,0,0.5059,f-lora-l2-044 f-lora-l2-064 f-lora3-l2-044
+l2-median3,MI355X train only rows with gradient (median of 3 runs),yes,25,0.6787,f-lora-l2-044 f-lora-l2-064 f-lora3-l2-044
+lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA; earlier code),no,0,0.4971,lora-v8403-native-t073e-087
+lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA; earlier code),no,5,0.5039,lora-v8403-native-t073e-087
+lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA; earlier code),no,10,0.5361,lora-v8403-native-t073e-087
+lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA; earlier code),no,15,0.5732,lora-v8403-native-t073e-087
+lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA; earlier code),no,20,0.6152,lora-v8403-native-t073e-087
+lora-v8403-native-t073e-087,MI355X eval every 5 steps (no routed-expert LoRA; earlier code),no,25,0.6777,lora-v8403-native-t073e-087

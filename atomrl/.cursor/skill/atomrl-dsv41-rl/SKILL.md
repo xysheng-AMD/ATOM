@@ -34,7 +34,7 @@ The worked example is `examples/DSv41RL/` (configs, `run_dsv41.sh`, `aiter_patch
 | Rollout | ATOM, 2 replicas of TP4 with expert parallel 4, `max_num_seqs` 512, FP8 dense + FP4 experts as released | ATOM, one TP8 x EP8 engine per node, BF16 experts and BF16 dense |
 | Weight sync | adapter only (3.53 GB with routed-expert LoRA) | all parameters every step, zero-copy IPC on the same GPU, pipeline-group broadcast across nodes |
 | Optimizer state | on GPU (small) | streamed per step: expert fp32 master in host memory when it fits, BF16 moments on NVMe |
-| Step time measured | 210.6 s | 161.0 s |
+| Step time measured | 203.0 s | 140.6 s |
 
 Pick the fast full-parameter setup only if each node has room for the expert fp32 master
 (1.09 TB per 8-GPU node) plus the offloaded trainer weights (0.61 TB); the measured run

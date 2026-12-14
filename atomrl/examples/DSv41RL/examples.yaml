@@ -65,7 +65,8 @@ examples:
       Each node needs ~2.3 TB of host memory (the routed experts' fp32 master, 1.09 TB, is pinned
       there, and the trainer's parameters, 0.61 TB, are parked there during the rollout) and
       ~1.1 TB of local NVMe at OPTSTATE_DIR for the experts' BF16 moments (set it in the site's
-      env and mounts; the default, <data_root>/optstate, is only right on local NVMe). 161 s a step over 80 steps; ~153 s with zero-advantage rows skipped.
+      env and mounts; the default, <data_root>/optstate, is only right on local NVMe). 140.6 s a step
+      (median of steps 2-79 of an 80-step run); validation accuracy 0.492 -> 0.804 in 80 steps.
     smoke:
       config: configs/grpo_dsv41_flash_fullparam_2node.yaml
       steps: 10
@@ -99,7 +100,8 @@ examples:
     notes: >-
       The same as dsv41-flash-fullparam-2node with algorithm.skip_zero_advantage=true: a GRPO
       group whose responses all score the same has zero advantage, so with no KL term its rows
-      give no gradient and are not forwarded. ~74% of the rows at the start; ~153 s a step.
+      give no gradient and are not forwarded. ~74% of the rows at the start; 125.8 s a step
+      (median of steps 2-79 of an 80-step run); validation accuracy 0.494 -> 0.782 in 80 steps.
     smoke:
       config: configs/grpo_dsv41_flash_fullparam_2node.yaml
       steps: 10
@@ -139,8 +141,8 @@ examples:
       VAL_FILE: "{data_root}/data/dsv41rl/dapo17k_heldout128.parquet"
       ATOM_AITER_FLYDSL_MOE_KERNELS: "{ex_dir}/aiter_patch/moe_kernels.py"
     notes: >-
-      210.6 s a step (steps 2-6, three runs), 1.50x verl #8403's 315.6 s on 2 x 4 GB200;
-      validation accuracy 0.512 -> 0.675 in 25 steps.
+      203.0 s a step (median of steps 2-24, median of three runs), 1.55x verl #8403's 315.6 s on
+      2 x 4 GB200; validation accuracy 0.505 -> 0.676 in 25 steps (median of three runs).
     smoke:
       config: configs/dapo_dsv41_flash_lora_routed_1node.yaml
       steps: 7
@@ -167,7 +169,7 @@ examples:
       checks:
         step: 25
         metrics:
-          # 0.6748 (from 0.5117)
+          # 0.6904, 0.6758, 0.6729 (from 0.5000, 0.5205, 0.5049)
           - {name: val-core/acc/mean@8, min: 0.62}
           - {name: timing_s/step, info: true}
 
@@ -180,8 +182,8 @@ examples:
     env: *lora_env
     notes: >-
       algorithm.skip_zero_advantage=true; rollout_corr and k3 then cover the trained rows only.
-      117.5 s a step (steps 2-6, three runs), 2.69x verl #8403; validation accuracy 0.515 -> 0.674
-      in 25 steps.
+      118.6 s a step (median of steps 2-24, median of three runs), 2.66x verl #8403; validation
+      accuracy 0.506 -> 0.679 in 25 steps (median of three runs).
     smoke:
       config: configs/dapo_dsv41_flash_lora_routed_zeroadv_1node.yaml
       steps: 7
@@ -209,6 +211,6 @@ examples:
       checks:
         step: 25
         metrics:
-          # 0.6738 (from 0.5146)
+          # 0.6787, 0.6836, 0.6670 (from 0.5254, 0.5059, 0.5049)
           - {name: val-core/acc/mean@8, min: 0.62}
           - {name: timing_s/step, info: true}

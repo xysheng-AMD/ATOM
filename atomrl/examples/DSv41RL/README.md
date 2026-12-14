@@ -5,11 +5,11 @@ colocated ATOM rollout) on AMD Instinct MI355X, each run with the algorithm and 
 a published NVIDIA-platform result. [中文](README_cn.md)
 
 - **LoRA, against verl #8403 on 8 GB200** (same work, including LoRA on the routed experts):
-  210.6 s a step on 8 MI355X against 315.6 s, **1.50x**. Over 25 steps, the statistic verl
-  reports, it is 206.3 s and 1.53x (1.45x on the 25-step median). Validation accuracy rises from
-  51.2% to 67.5% in 25 steps; verl's goes from 49.2% to 68.9%.
-- **Full-parameter, against Miles' recipe on 16 GB300**: 161.0 s a step on 16 MI355X against
-  672 s, **about 4.2x**. Validation accuracy rises from 0.50 to 0.77 in 80 steps.
+  203.0 s a step on 8 MI355X against 315.6 s, **1.55x**. Over 25 steps, the statistic verl
+  reports, it is 206.4 s and 1.53x (1.46x on the 25-step median). Validation accuracy rises from
+  50.5% to 67.6% in 25 steps; verl's goes from 49.2% to 68.9%.
+- **Full-parameter, against Miles' recipe on 16 GB300**: 140.6 s a step on 16 MI355X against
+  672 s, **about 4.8x**. Validation accuracy rises from 0.49 to 0.80 in 80 steps.
 - Model, algorithm, data, samples per step, length limits, sampling and optimizer match the
   reference in both cases. Full-parameter RL of this model on 16 GPUs is bound by moving several
   terabytes per step and by software overhead, not by GPU math, so that row compares systems and
@@ -62,32 +62,37 @@ Every run behind these tables is in `measured/` (`comparison_runs.csv`, `lora_ru
 
 | | L1, MI355X | verl #8403, GB200 | Ratio |
 |---|---|---|---|
-| Step, mean of steps 2-6 over three runs | **210.6 s** (210.4-210.9) | 315.6 s (25-step mean) | **1.50** |
-| Step, 25-step mean | 206.3 s | 315.6 s | 1.53 |
-| Step, 25-step median | 205.0 s | 297.3 s | 1.45 |
-| Generation / old-policy / update / adapter sync | 63.0 / 45.0 / 92.6 / 9.9 s | 102.8 / 40.7 / 143.7 / 27.5 s | 1.63 / 0.90 / 1.55 / 2.8 |
-| Mean response length over 25 steps | 1,487 tokens | 1,482 tokens | same |
+| Step, median of steps 2-24 | **203.0 s** (201.9-204.5) | 315.6 s (25-step mean) | **1.55** |
+| Step, 25-step mean | 206.4 s (205.7-207.9) | 315.6 s | 1.53 |
+| Step, 25-step median | 203.0 s | 297.3 s | 1.46 |
+| Generation / old-policy / update / adapter sync | 62.7 / 39.8 / 90.5 / 9.4 s | 102.8 / 40.7 / 143.7 / 27.5 s | 1.64 / 1.02 / 1.59 / 2.9 |
+| Mean response length over 25 steps | 1,475-1,485 tokens | 1,482 tokens | same |
 | Adapter sent each step | 3.53 GB | same structure | |
 
-- The 25-step figures leave out the validation evaluation inside step 25, as verl's table does.
-  verl's mean is lifted by a few long steps (up to 470.7 s), so both the mean and the median are
-  listed.
-- LoRA on the routed experts costs about 13 s a step: +4.6 s generation, +0.9 s old-policy,
-  +4.5 s update, +3.3 s sync. Without it the step is 198.8 s, but that is less work than verl
-  does, so it is not compared.
+- Each figure is the median of three 25-step runs, with their range in brackets. The 25-step
+  figures include step 1, a one-time cost of about 340 s, and leave out the validation
+  evaluation inside step 25, as verl's table does. verl's mean is lifted by a few long steps (up
+  to 470.7 s), so both the mean and the median are listed.
+- On the previous code, LoRA on the routed experts cost about 13 s a step: +4.6 s generation,
+  +0.9 s old-policy, +4.5 s update, +3.3 s sync. Without it the step was 198.8 s, but that is
+  less work than verl does, so it is not compared.
 
 **L2: training only rows with a gradient**
 
 | | L2, MI355X | verl #8403, GB200 | Ratio |
 |---|---|---|---|
-| Step, mean of steps 2-6 over three runs | 117.5 s (117.2-118.2) | 315.6 s | 2.69 |
-| Step, 25-step mean | 119.0 s | 315.6 s | 2.65 |
-| Generation / old-policy / update / sync | 62.9 / 13.4 / 31.2 / 9.9 s | 102.8 / 40.7 / 143.7 / 27.5 s | |
+| Step, median of steps 2-24 | 118.6 s (118.0-120.0) | 315.6 s | 2.66 |
+| Step, 25-step mean | 124.4 s (121.2-124.6) | 315.6 s | 2.54 |
+| Generation / old-policy / update / sync | 63.0 / 13.5 / 32.6 / 10.0 s | 102.8 / 40.7 / 143.7 / 27.5 s | |
 
 - When all 8 responses to a prompt score the same, their advantages are zero and they carry no
   gradient; here that is about 73% of the rows each step, since a truncated response scores as
   wrong. L2 leaves them out of the update and the old-policy pass and still normalizes the loss
-  over the whole batch, so the gradient is the one L1 computes (unit-tested).
+  over the whole batch.
+- Skipping zero-advantage rows leaves the loss and the gradient unchanged: on the
+  full-parameter run the gradients match to bf16 reduction order. The LoRA configs pack
+  sequences dynamically, so dropping rows changes how the rest are packed; that moves the
+  numbers as much as changing `max_tokens_per_gpu` does and is not specific to skipping.
 - verl #8403 computes both passes on those rows, and Miles now skips them by default. L2
   measures that framework optimization; L1 is the like-for-like comparison.
 
@@ -97,30 +102,34 @@ Every run behind these tables is in `measured/` (`comparison_runs.csv`, `lora_ru
 
 | | F1, MI355X | Miles, GB300 | Ratio |
 |---|---|---|---|
-| Step | **161.0 s** | 672 s (11.2 min) | **about 4.2** |
-| Log-prob + training | 76.4 s | about 8 min | about 6 |
-| Generation + weight sync | 86.2 s | about 200 s | about 2.3 |
-| Step with the optimizer state all on NVMe, as Miles, and no CUDA graphs | 420.0 s | 672 s | 1.6 |
+| Step | **140.6 s** | 672 s (11.2 min) | **about 4.8** |
+| Log-prob + training | 74.4 s | 472 s | about 6.3 |
+| Generation + weight sync | 66.2 s | 200 s | about 3.0 |
+| Step with the optimizer state all on NVMe, as Miles, and no CUDA graphs (an earlier configuration) | 420.0 s | 672 s | 1.6 |
 
-- 161.0 s is the median of steps 2-79 of an 80-step run, leaving out step 40, which holds the
-  validation evaluation (77 steps; mean 161.3 s). Phase medians: 33.2 s generation, 6.7 s log-prob,
-  69.7 s update, 53.0 s weight sync. The four phases add up to the step within 0.02 s, and the
-  wall clock of steps 43-79 matches the step times plus evaluation (5,845 s against 5,835 s).
-  Step 1 is a one-time cost and not counted.
-- Of the 86.2 s for generation plus weight sync, about 29 s is inference. The other 57 s hands
-  the GPUs between training and inference: 46.5 s of zero-copy weight transfer (2.46 TB into the
-  two engines in 145 rounds, with the engines allocating weight memory as it arrives), 3 s to
+- 140.6 s is the median of steps 2-79 of an 80-step run, leaving out step 40, which holds the
+  validation evaluation (77 steps; mean 142.5 s). Phase medians: 32.4 s generation, 5.4 s
+  log-prob, 69.0 s update, 33.7 s weight sync. The four phases add up to the step within 0.02 s,
+  and the wall clock of steps 43-79 matches the step times plus evaluation (5,140 s against
+  5,131 s). Step 1 is a one-time cost and not counted.
+- Of the 66.2 s for generation plus weight sync, about 29 s is inference. The other 37 s hands
+  the GPUs between training and inference: 28.6 s of zero-copy weight transfer (2.46 TB into the
+  two engines in 145 rounds, with the engines allocating weight memory as it arrives), 2 s to
   park the trainer's parameters in host memory, 3 s to wake the KV cache and recapture CUDA
-  graphs, and about 4 s, counted under generation, to put the engine to sleep and bring the
+  graphs, and about 3 s, counted under generation, to put the engine to sleep and bring the
   trainer's parameters back.
 - Miles' figures are from its documentation: 11.2 min a step on the recommended TP4 / PP2 / EP8
-  layout, 200 s of it the rollout wait with weight sync included. Another line of the same page
-  says "2 min weight sync + rollout, ~8 min train + log-prob", which does not add up to 11.2 min;
-  200 s plus the 472 s of training does (672 s), as does the other layout (493 + 449 = 942 s,
-  15.7 min), so 200 s is used. The step ratio uses only the 672 s and does not depend on the
-  split.
-- F2 (only rows with a gradient) takes about 153 s, about 4.4x: 152.9 s over steps 3-10, three
-  more runs at 150.1-158.6 s, and about 167 s without the skip on the same nodes.
+  layout, 200 s of it the rollout wait with weight sync included and the other 472 s training
+  and log-prob. Another line of the same page says "2 min weight sync + rollout, ~8 min train +
+  log-prob", which does not add up to 11.2 min; 200 s plus 472 s does (672 s), as does the other
+  layout (493 + 449 = 942 s, 15.7 min), so 200 s is used. The step ratio uses only the 672 s and
+  does not depend on the split.
+- Training accounts for most of the gap: 472 s against 74.4 s, while generation plus sync is
+  200 s against 66.2 s. Even if Miles generated and synced as fast as F1, its step would still
+  take about 3.8 times as long.
+- F2 (only rows with a gradient) takes 125.8 s, about 5.3x, the same median of steps 2-79 of an
+  80-step run without step 40. Phase medians: 32.1 s generation, 3.2 s log-prob, 58.4 s update,
+  31.1 s weight sync.
 
 ### Why full-parameter RL is faster here
 
@@ -144,9 +153,9 @@ bandwidth set is small, and the three GPUs' peaks for it are close.
 | Generation without CUDA graphs (Miles keeps decode CUDA graphs; shown only for scale) | +120 s a step in generation |
 
   The first two are what the host memory buys, about 73 s together. Adding them to F1 gives an
-  estimated 234 s, still about 2.9x faster than 672 s; the rest is the training and inference
-  engines themselves, which Miles does not break down. The three measurements were taken on
-  the configuration before F1 (204 s a step).
+  estimated 214 s, still about 3.1x faster than 672 s; the rest is the training and inference
+  engines themselves, which Miles does not break down. The three measurements were taken on an
+  earlier configuration at 204 s a step.
 - **Inference has the same hardware bound on both sides; the rollout gap is outside it.** Each
   decode step reads the selected BF16 experts from HBM, and both GPUs have about 8 TB/s, which
   puts 2,048 decode steps at about 20 s at best (estimate). F1 generates in about 29 s, about
@@ -168,16 +177,17 @@ responses, temperature 1.0, one seed)
 | Step | 0 | 5 | 10 | 15 | 20 | 25 |
 |---|---|---|---|---|---|---|
 | verl #8403, 8 GB200 | 49.22 | 52.44 | 53.81 | 58.69 | 64.36 | 68.85 |
-| L1 | 51.17 | | | | | 67.48 |
-| L2 | 51.46 | | | | | 67.38 |
-| L1 without routed-expert LoRA, evaluated every 5 steps | 49.71 | 50.39 | 53.61 | 57.32 | 61.52 | 67.77 |
+| L1, median of three runs | 50.49 | | | | | 67.58 |
+| L2, median of three runs | 50.59 | | | | | 67.87 |
+| L1 without routed-expert LoRA, evaluated every 5 steps, previous code | 49.71 | 50.39 | 53.61 | 57.32 | 61.52 | 67.77 |
 
 - verl evaluates on its own fixed 128 problems; these runs use 128 DAPO-Math-17k problems held
-  out of training. The same base model already scores 49.7-51.5% at step 0 across runs, so a
-  single evaluation moves by 1-2 points.
-- All runs train on the same prompts in the same order, so per-step training accuracy can be
-  differenced: L1 - L2 = -0.005 ± 0.002, and L1 minus the same configuration without
-  routed-expert LoRA = -0.001 ± 0.002 (25-step mean ± standard error).
+  out of training. At step 25 the three L1 runs score 67.29-69.04% and the three L2 runs
+  66.70-68.36%. The same base model already scores 49.7-52.5% at step 0 across runs, so a single
+  evaluation moves by 1-2 points.
+- All runs train on the same prompts in the same order. Mean training accuracy over 25 steps is
+  0.527 / 0.519 / 0.517 for the three L1 runs and 0.520 / 0.521 / 0.519 for L2, a difference of
+  0.001 ± 0.003 (standard error across runs).
 
 ![LoRA validation accuracy](report/charts/fig2_lora_validation.png)
 
@@ -185,17 +195,21 @@ responses, temperature 1.0, one seed)
 
 | | F1, MI355X | Miles, GB300 |
 |---|---|---|
-| Validation accuracy, 256 problems x 4, same problems throughout | 0.496 -> 0.663 -> 0.771 (steps 0 / 40 / 80) | not published |
-| Training reward, 5-step mean | 0.530 -> 0.685 (last 10 steps) | 0.51 -> 0.78 over 80 steps |
+| Validation accuracy, 256 problems x 4, same problems throughout | 0.492 -> 0.694 -> 0.804 (steps 0 / 40 / 80) | not published |
+| Training reward, 5-step mean | 0.512 -> 0.704 (last 10 steps) | 0.51 -> 0.78 over 80 steps |
 | Mean per-token train-inference \|Δ\| | 0.017-0.027 nats | 0.017-0.025 nats |
-| Train-inference KL (k1, Miles' `train_rollout_kl`) | 0.0011-0.0023 | 0.0012-0.0017 |
+| Train-inference KL (k1, Miles' `train_rollout_kl`) | 0.0012-0.0020 | 0.0012-0.0017 |
 
-- The training reward starts at the same level and rises the same way, and ends about 0.09
+- The training reward starts at the same level and rises the same way, and ends about 0.08
   lower. Miles publishes only the first and last values, from its TP4 / PP1 / EP16 layout, with
   its own prompt order and seed, so one run cannot tell where the difference comes from.
-- Against the same algorithm without the training-side optimizations, F1's per-step training
-  accuracy differs by -0.003 ± 0.004 over 80 steps; F2 against F1 by -0.005 ± 0.004. F2's validation
-  accuracy is 0.492 -> 0.674 -> 0.764.
+- Two runs of the same configuration can differ by 0.03-0.05 in mean training accuracy over 40
+  steps, though they train on the same prompts (per-step accuracies correlate at 0.93-0.98), so
+  training effect is compared across several runs. Skipping zero-advantage rows against not
+  skipping, four 40-step runs each (three of the eight on the previous code): training accuracy
+  differs by -0.005 ± 0.013 and step-40 validation accuracy by -0.018 ± 0.022 (standard error
+  across runs), both within the run-to-run spread. F2's validation accuracy over 80 steps is
+  0.494 -> 0.709 -> 0.782.
 
 ![Full-parameter convergence](report/charts/fig3_full_convergence.png)
 
@@ -229,8 +243,8 @@ not.
 
 | | L1, MI355X | verl #8403 |
 |---|---|---|
-| k3 | 6.5-6.7e-3 | 0 |
-| mean \|Δ\| | 0.045 | 0 |
+| k3 | 6.7e-3 | 0 |
+| mean \|Δ\| | 0.0445 | 0 |
 | tokens with \|Δ\| > 0.1 | about 14% | 0 |
 
 - verl reaches bit-identical log-probs by calling vLLM's operators in training. Here training
@@ -314,6 +328,8 @@ switches, correctness checks and known failures for these runs.
 - Validation accuracy: sampled before training on a fixed problem set, several samples a problem.
 - Train-inference mismatch: k1, k3 and |Δ| as defined above; with zero-advantage rows skipped
   they cover the trained rows only.
+- Entropy (`actor/entropy`): with zero-advantage rows skipped it also covers the trained rows
+  only, against every row without the skip, so the two kinds of run cannot be compared on it.
 
 ## Failures and fixes
 

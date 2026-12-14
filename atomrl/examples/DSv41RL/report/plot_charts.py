@@ -113,8 +113,8 @@ def lora_validation_chart():
             "marker": "s",
             "linestyle": "--",
         },
-        "t-rlrefv-050": {"color": AMD, "marker": "D", "linestyle": "-"},
-        "t-rlorav-087": {"color": "#F28E2B", "marker": "^", "linestyle": ":"},
+        "l1-median3": {"color": AMD, "marker": "D", "linestyle": "-"},
+        "l2-median3": {"color": "#F28E2B", "marker": "^", "linestyle": ":"},
     }
     for run, style in styles.items():
         points = [r for r in data if r["run"] == run]
@@ -135,8 +135,8 @@ def full_convergence_chart():
     fig, (ax_eval, ax_reward) = plt.subplots(1, 2, figsize=(12, 4.5))
 
     for run, color, marker in (
-        ("f-at-conv80", AMD, "o"),
-        ("f-at4-zconv80", "#F28E2B", "^"),
+        ("f-fp80-plain", AMD, "o"),
+        ("f-fp80-zeroadv2", "#F28E2B", "^"),
     ):
         points = [r for r in data if r["run"] == run and r["metric"] == "val_acc"]
         ax_eval.plot(
@@ -154,7 +154,7 @@ def full_convergence_chart():
     reward = [
         r
         for r in data
-        if r["run"] == "f-at-conv80" and r["metric"] == "train_reward_5step_mean"
+        if r["run"] == "f-fp80-plain" and r["metric"] == "train_reward_5step_mean"
     ]
     centers = [int(r["step_or_window"].split("-")[0]) + 2 for r in reward]
     ax_reward.plot(
