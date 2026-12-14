@@ -6,10 +6,10 @@ a published NVIDIA-platform result. [中文](README_cn.md)
 
 - **LoRA, against verl #8403 on 8 GB200** (same work, including LoRA on the routed experts):
   210.6 s a step on 8 MI355X against 315.6 s, **1.50x**. Over 25 steps, the statistic verl
-  reports, it is 206.3 s and 1.53x (1.45x on the 25-step median). Held-out accuracy rises from
+  reports, it is 206.3 s and 1.53x (1.45x on the 25-step median). Validation accuracy rises from
   51.2% to 67.5% in 25 steps; verl's goes from 49.2% to 68.9%.
 - **Full-parameter, against Miles' recipe on 16 GB300**: 161.0 s a step on 16 MI355X against
-  672 s, **about 4.2x**. Held-out accuracy rises from 0.50 to 0.77 in 80 steps.
+  672 s, **about 4.2x**. Validation accuracy rises from 0.50 to 0.77 in 80 steps.
 - Model, algorithm, data, samples per step, length limits, sampling and optimizer match the
   reference in both cases. Full-parameter RL of this model on 16 GPUs is bound by moving several
   terabytes per step and by software overhead, not by GPU math, so that row compares systems and
@@ -69,7 +69,7 @@ Every run behind these tables is in `measured/` (`comparison_runs.csv`, `lora_ru
 | Mean response length over 25 steps | 1,487 tokens | 1,482 tokens | same |
 | Adapter sent each step | 3.53 GB | same structure | |
 
-- The 25-step figures leave out the held-out evaluation inside step 25, as verl's table does.
+- The 25-step figures leave out the validation evaluation inside step 25, as verl's table does.
   verl's mean is lifted by a few long steps (up to 470.7 s), so both the mean and the median are
   listed.
 - LoRA on the routed experts costs about 13 s a step: +4.6 s generation, +0.9 s old-policy,
@@ -103,11 +103,22 @@ Every run behind these tables is in `measured/` (`comparison_runs.csv`, `lora_ru
 | Step with the optimizer state all on NVMe, as Miles, and no CUDA graphs | 420.0 s | 672 s | 1.6 |
 
 - 161.0 s is the median of steps 2-79 of an 80-step run, leaving out step 40, which holds the
-  held-out evaluation (77 steps; mean 161.3 s). Phase medians: 33.2 s generation, 6.7 s log-prob,
-  69.7 s update, 53.0 s weight sync. Step 1 is a one-time cost and not counted.
+  validation evaluation (77 steps; mean 161.3 s). Phase medians: 33.2 s generation, 6.7 s log-prob,
+  69.7 s update, 53.0 s weight sync. The four phases add up to the step within 0.02 s, and the
+  wall clock of steps 43-79 matches the step times plus evaluation (5,845 s against 5,835 s).
+  Step 1 is a one-time cost and not counted.
+- Of the 86.2 s for generation plus weight sync, about 29 s is inference. The other 57 s hands
+  the GPUs between training and inference: 46.5 s of zero-copy weight transfer (2.46 TB into the
+  two engines in 145 rounds, with the engines allocating weight memory as it arrives), 3 s to
+  park the trainer's parameters in host memory, 3 s to wake the KV cache and recapture CUDA
+  graphs, and about 4 s, counted under generation, to put the engine to sleep and bring the
+  trainer's parameters back.
 - Miles' figures are from its documentation: 11.2 min a step on the recommended TP4 / PP2 / EP8
-  layout, of which about 200 s is the rollout wait, weight sync included ("2 min weight sync +
-  rollout, ~8 min train + log-prob"), so it is set against generation plus weight sync here.
+  layout, 200 s of it the rollout wait with weight sync included. Another line of the same page
+  says "2 min weight sync + rollout, ~8 min train + log-prob", which does not add up to 11.2 min;
+  200 s plus the 472 s of training does (672 s), as does the other layout (493 + 449 = 942 s,
+  15.7 min), so 200 s is used. The step ratio uses only the 672 s and does not depend on the
+  split.
 - F2 (only rows with a gradient) takes about 153 s, about 4.4x: 152.9 s over steps 3-10, three
   more runs at 150.1-158.6 s, and about 167 s without the skip on the same nodes.
 
@@ -136,16 +147,22 @@ bandwidth set is small, and the three GPUs' peaks for it are close.
   estimated 234 s, still about 2.9x faster than 672 s; the rest is the training and inference
   engines themselves, which Miles does not break down. The three measurements were taken on
   the configuration before F1 (204 s a step).
-- **Generation has the same hardware bound on both sides.** Each decode step reads the selected
-  BF16 experts from HBM, and both GPUs have about 8 TB/s. F1 takes about 16 ms a decode step;
-  in Miles' documentation, turning on decode CUDA graphs alone took the rollout wait from 493 s
-  to 200 s, so that phase is bound by software overhead.
+- **Inference has the same hardware bound on both sides; the rollout gap is outside it.** Each
+  decode step reads the selected BF16 experts from HBM, and both GPUs have about 8 TB/s, which
+  puts 2,048 decode steps at about 20 s at best (estimate). F1 generates in about 29 s, about
+  14 ms a decode step. Miles does not say how its 200 s splits between inference and handoff,
+  but its handoff does more every step: the engines release all of their weight, KV-cache and
+  CUDA-graph memory when they sleep and take it back when they wake, the trainer's weights go
+  to NVMe and come back (about +25 s a step when done the same way on MI355X, table above), and
+  the engram tables are kept in host memory. In its documentation, turning on decode CUDA
+  graphs alone took the rollout wait from 493 s to 200 s, so that phase is bound by software
+  overhead.
 
 ![Full-parameter single factors](report/charts/fig4_full_single_factor.png)
 
 ### Training effect
 
-**LoRA against verl's published held-out curve** (128 problems x 8 samples, 2,048-token
+**LoRA against verl's published validation curve** (128 problems x 8 samples, 2,048-token
 responses, temperature 1.0, one seed)
 
 | Step | 0 | 5 | 10 | 15 | 20 | 25 |
@@ -162,13 +179,13 @@ responses, temperature 1.0, one seed)
   differenced: L1 - L2 = -0.005 ± 0.002, and L1 minus the same configuration without
   routed-expert LoRA = -0.001 ± 0.002 (25-step mean ± standard error).
 
-![LoRA held-out accuracy](report/charts/fig2_lora_heldout.png)
+![LoRA validation accuracy](report/charts/fig2_lora_validation.png)
 
 **Full-parameter against Miles' published results**
 
 | | F1, MI355X | Miles, GB300 |
 |---|---|---|
-| Held-out accuracy, 256 problems x 4, same problems throughout | 0.496 -> 0.663 -> 0.771 (steps 0 / 40 / 80) | not published |
+| Validation accuracy, 256 problems x 4, same problems throughout | 0.496 -> 0.663 -> 0.771 (steps 0 / 40 / 80) | not published |
 | Training reward, 5-step mean | 0.530 -> 0.685 (last 10 steps) | 0.51 -> 0.78 over 80 steps |
 | Mean per-token train-inference \|Δ\| | 0.017-0.027 nats | 0.017-0.025 nats |
 | Train-inference KL (k1, Miles' `train_rollout_kl`) | 0.0011-0.0023 | 0.0012-0.0017 |
@@ -177,7 +194,7 @@ responses, temperature 1.0, one seed)
   lower. Miles publishes only the first and last values, from its TP4 / PP1 / EP16 layout, with
   its own prompt order and seed, so one run cannot tell where the difference comes from.
 - Against the same algorithm without the training-side optimizations, F1's per-step training
-  accuracy differs by -0.003 ± 0.004 over 80 steps; F2 against F1 by -0.005 ± 0.004. F2's held-out
+  accuracy differs by -0.003 ± 0.004 over 80 steps; F2 against F1 by -0.005 ± 0.004. F2's validation
   accuracy is 0.492 -> 0.674 -> 0.764.
 
 ![Full-parameter convergence](report/charts/fig3_full_convergence.png)
@@ -243,7 +260,7 @@ Besides its 8 GPUs, each node needs:
 
 Everything lives under the site's data root, at the same path on every node.
 
-1. The DAPO-Math split (training set and held-out sets, under `data/dsv41rl/`):
+1. The DAPO-Math split (training set and validation sets, under `data/dsv41rl/`):
    `bash examples/run.sh prepare dsv41-flash-fullparam-2node`, which runs
    `../DAPO/tools/prepare_data.py` and then `prepare_data.py`.
 2. The checkpoint with BF16 routed experts, from the release (MXFP4 experts), on one GPU of the
@@ -287,10 +304,10 @@ switches, correctness checks and known failures for these runs.
 ## Metrics
 
 - Step: wall-clock time of a step, covering generation, the old-policy pass, the update and the
-  weight sync; held-out evaluation excluded.
+  weight sync; validation evaluation excluded.
 - Response tokens per second per GPU: all response tokens of a step / step time / GPUs, also
   for L2 and F2.
-- Held-out accuracy: sampled before training on a fixed problem set, several samples a problem.
+- Validation accuracy: sampled before training on a fixed problem set, several samples a problem.
 - Train-inference mismatch: k1, k3 and |Δ| as defined above; with zero-advantage rows skipped
   they cover the trained rows only.
 

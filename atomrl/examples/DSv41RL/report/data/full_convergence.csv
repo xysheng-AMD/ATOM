@@ -1,10 +1,10 @@
 run,label,metric,step_or_window,value,source
-f-at-conv80,MI355X full-parameter,heldout_acc,0,0.4961,f-at-conv80
-f-at-conv80,MI355X full-parameter,heldout_acc,40,0.6631,f-at-conv80
-f-at-conv80,MI355X full-parameter,heldout_acc,80,0.7705,f-at-conv80
-f-at4-zconv80,MI355X full-parameter + train only rows with gradient,heldout_acc,0,0.4922,f-at4-zconv80
-f-at4-zconv80,MI355X full-parameter + train only rows with gradient,heldout_acc,40,0.6738,f-at4-zconv80
-f-at4-zconv80,MI355X full-parameter + train only rows with gradient,heldout_acc,80,0.7637,f-at4-zconv80
+f-at-conv80,MI355X full-parameter,val_acc,0,0.4961,f-at-conv80
+f-at-conv80,MI355X full-parameter,val_acc,40,0.6631,f-at-conv80
+f-at-conv80,MI355X full-parameter,val_acc,80,0.7705,f-at-conv80
+f-at4-zconv80,MI355X full-parameter + train only rows with gradient,val_acc,0,0.4922,f-at4-zconv80
+f-at4-zconv80,MI355X full-parameter + train only rows with gradient,val_acc,40,0.6738,f-at4-zconv80
+f-at4-zconv80,MI355X full-parameter + train only rows with gradient,val_acc,80,0.7637,f-at4-zconv80
 f-at-conv80,MI355X full-parameter,train_reward_5step_mean,1-5,0.530,f-at-conv80
 f-at-conv80,MI355X full-parameter,train_reward_5step_mean,6-10,0.545,f-at-conv80
 f-at-conv80,MI355X full-parameter,train_reward_5step_mean,11-15,0.511,f-at-conv80

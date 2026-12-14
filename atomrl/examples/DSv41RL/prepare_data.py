@@ -2,11 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Split DAPO-Math-17k into the training set and the held-out evaluation of the DSv41RL examples.
+"""Split DAPO-Math-17k into the training set and the validation set of the DSv41RL examples.
 
 Reads the filtered DAPO-Math-17k that examples/DAPO/tools/prepare_data.py writes (it repeats
 each problem about 100 times), keeps each distinct prompt once, holds 256 of them out and trains
-on the rest, so no copy of a held-out problem reaches the training stream. The evaluation takes
+on the rest, so no copy of a validation problem reaches the training stream. The evaluation takes
 128 of the 256 (verl #8403's evaluation: 128 problems x 8 samples).
 
     python3 examples/DSv41RL/prepare_data.py --data-root "$DATA_ROOT"

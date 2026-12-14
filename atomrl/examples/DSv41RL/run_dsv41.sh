@@ -11,7 +11,7 @@
 # (see README.md for how each is made); the variables below override the defaults. run.sh sets
 # STEPS, LOG, EXTRA_OVERRIDE (extra key=value overrides) and, on two nodes, RAY_ROLE.
 #   MODEL_PATH     checkpoint with BF16 routed experts (tools/convert_bf16_experts.py)
-#   TRAIN_FILE     training prompts; VAL_FILE the held-out set ("" for none), both from prepare_data.py
+#   TRAIN_FILE     training prompts; VAL_FILE the validation set ("" for none), both from prepare_data.py
 #   MEGATRON_DSV4  the DeepSeek-V4-patched Megatron-Core (../DAPO/dsv41/megatron/build_megatron_dsv4.sh)
 #   OPTSTATE_DIR   where full-parameter runs stream the routed experts' Adam moments: local NVMe
 #                  on every node, ~1.1 TB a node for the full model (configs say so where it applies)
@@ -92,7 +92,7 @@ if grep -q '^ *expert_optimizer_stream:' "$CONFIG"; then
   STREAM=(policy.training.megatron_cfg.expert_optimizer_stream.dir="$OPTSTATE_DIR")
 fi
 
-# No held-out set: `val_dataset=` alone would read as None, which the field (a string) refuses.
+# No validation set: `val_dataset=` alone would read as None, which the field (a string) refuses.
 VAL_ARG="val_dataset=$VAL_FILE"
 [ -n "$VAL_FILE" ] || VAL_ARG='val_dataset=""'
 

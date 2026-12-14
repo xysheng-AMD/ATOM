@@ -1,4 +1,4 @@
-tag,framework,workload,routed_expert_lora,skip_zero_advantage,gpus,statistic,step_s,gen_s,old_logprob_s,update_s,sync_s,heldout_first,heldout_last,k1,k3,abs_diff
+tag,framework,workload,routed_expert_lora,skip_zero_advantage,gpus,statistic,step_s,gen_s,old_logprob_s,update_s,sync_s,val_first,val_last,k1,k3,abs_diff
 t-rlref1-050,AtomRL,LoRA vs verl #8403,yes,no,8,mean of steps 2-6,210.9,63.1,45.0,92.8,9.9,,,5.62e-03,6.54e-03,0.0447
 t-rlref2-050,AtomRL,LoRA vs verl #8403,yes,no,8,mean of steps 2-6,210.4,63.0,45.2,92.2,10.0,,,5.57e-03,6.53e-03,0.0445
 t-rlref3-050,AtomRL,LoRA vs verl #8403,yes,no,8,mean of steps 2-6,210.6,63.0,44.9,92.8,9.8,,,5.60e-03,6.57e-03,0.0447
@@ -10,7 +10,7 @@ t-rlorav-087,AtomRL,LoRA vs verl #8403,yes,update and old-policy,8,25-step mean 
 lora-v8403-native-ref-087,Lumen-RL,LoRA vs verl #8403 (reference only),no,no,8,mean of steps 2-6,198.5,58.4,44.4,88.9,6.6,,,5.72e-03,,
 lora-v8403-native-ref2-087,Lumen-RL,LoRA vs verl #8403 (reference only),no,no,8,mean of steps 2-6,199.7,59.0,44.4,89.6,6.6,,,5.48e-03,,
 lora-v8403-native-ref3-050,Lumen-RL,LoRA vs verl #8403 (reference only),no,no,8,mean of steps 2-6,198.2,58.9,43.9,88.6,6.6,,,5.68e-03,,
-lora-v8403-native-t073e-087,Lumen-RL,LoRA vs verl #8403 (eval every 5 steps; eager rollout; reference only),no,no,8,held-out only,432.8,221.0,53.1,113.3,2.1,0.4971@0,0.6777@25,5.69e-03,,
+lora-v8403-native-t073e-087,Lumen-RL,LoRA vs verl #8403 (eval every 5 steps; eager rollout; reference only),no,no,8,validation only,432.8,221.0,53.1,113.3,2.1,0.4971@0,0.6777@25,5.69e-03,,
 f-at-conv80,AtomRL,full-parameter vs Miles,n/a,no,16,median of steps 2-79 excl. step 40,161.0,33.2,6.7,69.7,53.0,0.4961@0,0.7705@80,1.60e-03,1.73e-03,0.0225
 f-at4-zconv80,AtomRL,full-parameter vs Miles,n/a,update and old-policy,16,convergence only (step time not used),129.5,33.6,1.6,58.6,35.1,0.4922@0,0.7637@80,1.51e-03,1.63e-03,0.0216
 f-at3-z1,AtomRL,full-parameter vs Miles,n/a,update and old-policy,16,median of steps 3-10,156.8,35.4,3.5,58.8,59.5,,,1.58e-03,1.61e-03,0.0223

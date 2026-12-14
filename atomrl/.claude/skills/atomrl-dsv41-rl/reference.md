@@ -151,8 +151,8 @@ Settings are the ones in the example configurations
 
 | Row | Hardware | Step | Against | Convergence |
 |---|---|---|---|---|
-| LoRA, same work as verl (with routed-expert LoRA) | 8 x MI355X | 210.6 s (25-step mean 206.3 s) | verl #8403 315.6 s on 8 x GB200: 1.50x (1.53x) | held-out 51.2 → 67.5% in 25 steps; verl 49.2 → 68.9% |
+| LoRA, same work as verl (with routed-expert LoRA) | 8 x MI355X | 210.6 s (25-step mean 206.3 s) | verl #8403 315.6 s on 8 x GB200: 1.50x (1.53x) | validation 51.2 → 67.5% in 25 steps; verl 49.2 → 68.9% |
 | LoRA, rows with gradient only | 8 x MI355X | 117.5 s (119.0 s) | 2.69x (2.65x) | 51.5 → 67.4% |
-| Full-parameter | 16 x MI355X | 161.0 s (median, 80 steps) | Miles 672 s on 16 x GB300: about 4.2x | held-out 0.50 → 0.77 in 80 steps |
+| Full-parameter | 16 x MI355X | 161.0 s (median, 80 steps) | Miles 672 s on 16 x GB300: about 4.2x | validation 0.50 → 0.77 in 80 steps |
 | Full-parameter, rows with gradient only | 16 x MI355X | about 153 s | about 4.4x | 0.49 → 0.76 |
 | Full-parameter, optimizer fully on NVMe and eager rollout | 16 x MI355X | 420.0 s | 1.6x | — |

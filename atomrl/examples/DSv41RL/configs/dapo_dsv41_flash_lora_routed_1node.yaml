@@ -15,7 +15,7 @@
 # (20480 for the log-prob pass); two TP4 ATOM replicas with expert parallelism, colocated,
 # the adapters sent unmerged (native LoRA).
 # Measured: 210.6 s a step, the mean of steps 2-6 over three 7-step runs (210.4-210.9), 1.50x
-# verl's 315.6 s; held-out accuracy 51.2% -> 67.5% in 25 steps (README.md).
+# verl's 315.6 s; validation accuracy 51.2% -> 67.5% in 25 steps (README.md).
 
 cluster:
   num_nodes: 1
@@ -199,12 +199,12 @@ quantization:
     rollout_is_batch_normalize: false
 
 reward:
-  # DAPO-Math-17k, each problem once, less 256 held out (prepare_data.py)
+  # DAPO-Math-17k, each problem once, less the 256 kept for validation (prepare_data.py)
   dataset: "${oc.env:DATA_ROOT}/data/dsv41rl/dapo17k_train.parquet"
   shuffle: true
   shuffle_seed: 10086
 
-# 128 of the held-out problems x 8 samples, verl #8403's evaluation; the full run of the
+# 128 of the validation problems x 8 samples, verl #8403's evaluation; the full run of the
 # example evaluates before step 1 and after step 25.
 val_dataset: "${oc.env:DATA_ROOT}/data/dsv41rl/dapo17k_heldout128.parquet"
 val_steps: 0

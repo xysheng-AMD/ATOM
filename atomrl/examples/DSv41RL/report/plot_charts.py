@@ -103,8 +103,8 @@ def step_time_chart():
     plt.close(fig)
 
 
-def lora_heldout_chart():
-    data = rows("lora_heldout.csv")
+def lora_validation_chart():
+    data = rows("lora_validation.csv")
     fig, ax = plt.subplots(figsize=(7, 4.5))
     styles = {
         "verl8403": {"color": NV, "marker": "o", "linestyle": "-"},
@@ -119,14 +119,14 @@ def lora_heldout_chart():
     for run, style in styles.items():
         points = [r for r in data if r["run"] == run]
         steps = [int(r["step"]) for r in points]
-        accs = [100 * float(r["heldout_acc"]) for r in points]
+        accs = [100 * float(r["val_acc"]) for r in points]
         ax.plot(steps, accs, label=points[0]["label"], **style)
     ax.set_xlabel("training step")
-    ax.set_ylabel("held-out accuracy (%)")
-    ax.set_title("LoRA held-out accuracy, 128 prompts x 8 samples")
+    ax.set_ylabel("validation accuracy (%)")
+    ax.set_title("LoRA validation accuracy, 128 prompts x 8 samples")
     ax.legend(fontsize=8)
     fig.tight_layout()
-    fig.savefig(CHARTS / "fig2_lora_heldout.png", dpi=150)
+    fig.savefig(CHARTS / "fig2_lora_validation.png", dpi=150)
     plt.close(fig)
 
 
@@ -138,7 +138,7 @@ def full_convergence_chart():
         ("f-at-conv80", AMD, "o"),
         ("f-at4-zconv80", "#F28E2B", "^"),
     ):
-        points = [r for r in data if r["run"] == run and r["metric"] == "heldout_acc"]
+        points = [r for r in data if r["run"] == run and r["metric"] == "val_acc"]
         ax_eval.plot(
             [int(r["step_or_window"]) for r in points],
             [float(r["value"]) for r in points],
@@ -147,8 +147,8 @@ def full_convergence_chart():
             label=points[0]["label"],
         )
     ax_eval.set_xlabel("training step")
-    ax_eval.set_ylabel("held-out accuracy")
-    ax_eval.set_title("Full-parameter held-out accuracy, 256 prompts x 4 samples")
+    ax_eval.set_ylabel("validation accuracy")
+    ax_eval.set_title("Full-parameter validation accuracy, 256 prompts x 4 samples")
     ax_eval.legend(fontsize=8)
 
     reward = [
@@ -206,7 +206,7 @@ def single_factor_chart():
 def main():
     CHARTS.mkdir(exist_ok=True)
     step_time_chart()
-    lora_heldout_chart()
+    lora_validation_chart()
     full_convergence_chart()
     single_factor_chart()
 

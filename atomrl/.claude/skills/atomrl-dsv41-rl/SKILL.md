@@ -99,7 +99,7 @@ Every counted run passes all of these:
   average. Measure that floor on the same input first.
 - Convergence: a run with the training learning rate, same prompt order as the
   reference run, paired per-step accuracy within noise (per-step SD about 0.01 for
-  LoRA), and held-out accuracy rising like the published curve.
+  LoRA), and validation accuracy rising like the published curve.
 
 ## Workflow
 

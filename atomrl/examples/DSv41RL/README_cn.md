@@ -2,8 +2,8 @@
 
 用 AtomRL（Megatron-Core 训练，ATOM 生成）在 AMD Instinct MI355X 上训练 DeepSeek-V4.1-Flash，算法和公开的 NVIDIA 平台结果一致，比较每步时间和训练效果。[English](README.md)
 
-- **LoRA**：和 verl #8403 同工作量（含路由专家 LoRA）。8 × MI355X 每步 210.6 s，verl 在 8 × GB200 上是 315.6 s，快 1.50 倍；按 verl 的统计方式（25 步全程均值）是 206.3 s，快 1.53 倍，按 25 步中位数是 1.45 倍。25 步里留出集准确率 51.2% → 67.5%，verl 是 49.2% → 68.9%。
-- **全参**：16 × MI355X 每步 161.0 s，Miles 在 16 × GB300 上公开的配方是 672 s，快约 4.2 倍。80 步里留出集准确率 0.50 → 0.77。
+- **LoRA**：和 verl #8403 同工作量（含路由专家 LoRA）。8 × MI355X 每步 210.6 s，verl 在 8 × GB200 上是 315.6 s，快 1.50 倍；按 verl 的统计方式（25 步全程均值）是 206.3 s，快 1.53 倍，按 25 步中位数是 1.45 倍。25 步里验证集准确率 51.2% → 67.5%，verl 是 49.2% → 68.9%。
+- **全参**：16 × MI355X 每步 161.0 s，Miles 在 16 × GB300 上公开的配方是 672 s，快约 4.2 倍。80 步里验证集准确率 0.50 → 0.77。
 - 两组的模型、算法、数据、每步样本数、长度上限、采样参数、优化器都和对方一致。全参这个工作量受每步数 TB 的数据搬运和软件开销限制，GPU 算力只占很小一部分，所以这是系统和配方的比较，不是 GPU 的比较（见“全参为什么快”）。
 
 ## 例子
@@ -51,7 +51,7 @@
 | 25 步平均回复长度 | 1,487 token | 1,482 token | 相同 |
 | 每步同步的 adapter | 3.53 GB | 同结构 | |
 
-- 25 步数据不含第 25 步里的留出集评测（verl 的步时表也不含）。verl 的均值被几个长尾步拉高（最长 470.7 s），所以均值和中位数都列出。
+- 25 步数据不含第 25 步里的验证集评测（verl 的步时表也不含）。verl 的均值被几个长尾步拉高（最长 470.7 s），所以均值和中位数都列出。
 - 路由专家 LoRA 让每步多约 13 s：生成 +4.6、old-policy +0.9、训练更新 +4.5、同步 +3.3 s。不含路由专家 LoRA 时是 198.8 s，但那和 verl 不是同一工作量（verl 训练路由专家上的 adapter），只作参照。
 
 **只训练有梯度的样本（L2）**
@@ -76,8 +76,9 @@
 | 生成 + 权重同步 | 86.2 s | 约 200 s | 约 2.3 |
 | 整步：优化器状态和 Miles 一样全部落 NVMe、生成不开 CUDA graph | 420.0 s | 672 s | 1.6 |
 
-- 161.0 s 是一次 80 步运行第 2–79 步的中位数（去掉含留出集评测的第 40 步，共 77 步）；均值 161.3 s。各阶段中位：生成 33.2、log-prob 6.7、训练更新 69.7、权重同步 53.0 s。第 1 步是一次性开销，不计入。
-- Miles 的数取自它的文档：推荐布局 TP4 / PP2 / EP8 每步 11.2 min；约 200 s 的 rollout 等待包含权重同步（“2 min weight sync + rollout, ~8 min train + log-prob”），所以只和 MI355X 侧的“生成 + 权重同步”比。
+- 161.0 s 是一次 80 步运行第 2–79 步的中位数（去掉含验证集评测的第 40 步，共 77 步）；均值 161.3 s。各阶段中位：生成 33.2、log-prob 6.7、训练更新 69.7、权重同步 53.0 s。四段之和与整步只差 0.02 s，第 43–79 步的墙钟时间也和各步计时加评测相符（5,845 s 对 5,835 s）。第 1 步是一次性开销，不计入。
+- “生成 + 权重同步”的 86.2 s 里，推理本身约 29 s，其余约 57 s 是训练和推理之间的交接：零拷贝传权重 46.5 s（两个引擎共收 2.46 TB，分 145 轮，含推理侧边收边分配权重显存）、训练参数卸回主机 3 s、唤醒 KV 并重抓 CUDA graph 3 s，以及推理引擎睡下、训练参数从主机装回约 4 s（计在生成段里）。
+- Miles 的数取自它的文档：推荐布局 TP4 / PP2 / EP8 每步 11.2 min，其中 rollout 等待 200 s，含权重同步。文档另一处写的是“2 min weight sync + rollout, ~8 min train + log-prob”，2 + 8 和 11.2 对不上；200 s 加上训练段 472 s 正好是 672 s，另一种布局也自洽（493 + 449 = 942 s，即 15.7 min），所以按 200 s 算。整步倍数只用 672 s，不受这处出入影响。
 - F2（只训练有梯度的样本）：每步约 153 s，约 4.4 倍（第 3–10 步中位 152.9 s；另三次 150.1–158.6 s，同节点不跳过时约 167 s）。
 
 ### 全参为什么快
@@ -95,13 +96,13 @@
 | 生成不开 CUDA graph（Miles 开着 decode CUDA graph，这一项只用来说明它的分量） | 生成每步 +120 s |
 
   前两项正是主机内存大小带来的差别，合计约 73 s。照搬到 F1 上估算约 234 s，仍比 672 s 快约 2.9 倍；剩下的差距来自训练段和推理引擎本身的实现，Miles 没有公开它这两段的拆分。这三个实验是在比 F1 早一版的配置（204 s）上做的。
-- **生成段的硬件上限接近**：生成用 BF16 专家，每个 decode 步要从 HBM 读一遍被选中的专家权重，两边 HBM 带宽都是约 8 TB/s。F1 约 16 ms / decode 步；Miles 文档里只开 decode CUDA graph 一项就让 rollout 等待从 493 s 降到 200 s，说明那一段受软件开销限制。
+- **推理本身两边的硬件上限一样，rollout 段差在推理之外**：生成用 BF16 专家，每个 decode 步要从 HBM 读一遍被选中的专家权重，两边 HBM 带宽都是约 8 TB/s，按带宽估算 2,048 个 decode 步的下限约 20 s（估算）。F1 纯生成约 29 s，约 14 ms / decode 步。Miles 没有公开 200 s 里推理和交接各占多少，但它每步的交接比我们重：引擎睡下时把权重、KV、CUDA graph 的显存全部放掉，醒来再拿回；训练权重写到 NVMe 再读回（这一项照搬到 MI355X 上实测约 +25 s，见上表）；engram 表放在主机内存。它的文档里只开 decode CUDA graph 一项就让 rollout 等待从 493 s 降到 200 s，说明那一段受软件开销限制。
 
 ![全参单因素](report/charts/fig4_full_single_factor.png)
 
 ### 训练效果
 
-**LoRA：对照 verl 公开的留出集曲线**（128 题 × 每题 8 个样本，回复上限 2,048，温度 1.0；单个种子）
+**LoRA：对照 verl 公开的验证集曲线**（128 题 × 每题 8 个样本，回复上限 2,048，温度 1.0；单个种子）
 
 | 训练步 | 0 | 5 | 10 | 15 | 20 | 25 |
 |---|---|---|---|---|---|---|
@@ -113,19 +114,19 @@
 - verl 用它自己固定的 128 题，MI355X 侧用 DAPO-Math-17k 里不参与训练的 128 题。同一个底座模型在第 0 步的评测就有 49.7–51.5% 的差，单次评测的噪声约 1–2 个百分点。
 - 同题逐步配对：各次运行每一步训练的是同一批题。训练准确率逐步相减，L1 对 L2 −0.005 ± 0.002，L1 对不含路由专家 LoRA 的同配置 −0.001 ± 0.002（25 步均值 ± 标准误）。
 
-![LoRA 留出集](report/charts/fig2_lora_heldout.png)
+![LoRA 验证集](report/charts/fig2_lora_validation.png)
 
 **全参：对照 Miles 公开的结果**
 
 | | F1（MI355X） | Miles，GB300 |
 |---|---|---|
-| 留出集准确率（256 题 × 4，前后同一批题） | 0.496 → 0.663 → 0.771（第 0 / 40 / 80 步） | 未公开 |
+| 验证集准确率（256 题 × 4，前后同一批题） | 0.496 → 0.663 → 0.771（第 0 / 40 / 80 步） | 未公开 |
 | 训练 reward（5 步均值） | 0.530 → 0.685（最后 10 步） | 0.51 → 0.78（80 步） |
 | 训推逐 token \|Δ\| 均值 | 0.017–0.027 nats | 0.017–0.025 nats |
 | 训推 KL（k1，和 Miles 的 `train_rollout_kl` 同一定义） | 0.0011–0.0023 | 0.0012–0.0017 |
 
 - 训练 reward 起点相同、方向相同，末段低约 0.09。Miles 只公开了首尾两个数，它的 80 步曲线来自 TP4 / PP1 / EP16 布局，题目顺序和种子也不同，单次运行分不清差别来自哪里。
-- F1 和不开训练端优化的同算法 80 步运行同题逐步配对，训练准确率差 −0.003 ± 0.004；F2 对 F1 −0.005 ± 0.004。F2 的 80 步留出集 0.492 → 0.674 → 0.764。
+- F1 和不开训练端优化的同算法 80 步运行同题逐步配对，训练准确率差 −0.003 ± 0.004；F2 对 F1 −0.005 ± 0.004。F2 的 80 步验证集 0.492 → 0.674 → 0.764。
 
 ![全参收敛](report/charts/fig3_full_convergence.png)
 
@@ -171,7 +172,7 @@
 
 所有东西都放在 site 的数据根目录下，每个节点路径相同。
 
-1. DAPO-Math 的切分（训练集和留出集，在 `data/dsv41rl/` 下）：`bash examples/run.sh prepare dsv41-flash-fullparam-2node`，它先跑 `../DAPO/tools/prepare_data.py`，再跑 `prepare_data.py`。
+1. DAPO-Math 的切分（训练集和验证集，在 `data/dsv41rl/` 下）：`bash examples/run.sh prepare dsv41-flash-fullparam-2node`，它先跑 `../DAPO/tools/prepare_data.py`，再跑 `prepare_data.py`。
 2. 路由专家转成 BF16 的检查点（发布版是 MXFP4 专家），在例子镜像里用一张 GPU：`python3 tools/convert_bf16_experts.py <release> <data_root>/models/DeepSeek-V4.1-Flash-bf16experts`。
 3. 打了 DeepSeek-V4 补丁的 Megatron-Core，在有 docker 的主机上：`bash ../DAPO/dsv41/megatron/build_megatron_dsv4.sh <data_root>/megatron_dsv4`。
 4. LoRA 的例子直接用发布版检查点，放在 `<data_root>/models/DeepSeek-V4.1-Flash`。
@@ -184,7 +185,7 @@
 bash atomrl/examples/run.sh dsv41-flash-fullparam-2node --site site.yaml --atom-src "$PWD"          # 10 步，判定
 bash atomrl/examples/run.sh dsv41-flash-fullparam-2node --site site.yaml --atom-src "$PWD" --full   # 80 步
 bash atomrl/examples/run.sh L1 --site site.1node.yaml --atom-src "$PWD"          # 7 步，第 6 步判定
-bash atomrl/examples/run.sh L1 --site site.1node.yaml --atom-src "$PWD" --full   # 25 步，带留出集评测
+bash atomrl/examples/run.sh L1 --site site.1node.yaml --atom-src "$PWD" --full   # 25 步，带验证集评测
 ```
 
 不带 `--site` 时，`run.sh` 在本机跑 LoRA 例子，数据根目录取 `$DATA_ROOT`；`site.1node.example.yaml` 是经 ssh 或调度器访问的单节点的 site 文件。
@@ -197,9 +198,9 @@ skill `atomrl-dsv41-rl`（`atomrl/.claude/skills/atomrl-dsv41-rl/`）讲这些�
 
 ## 指标
 
-- 整步：每步的墙钟时间，含生成、old-policy、训练更新、权重同步；不含留出集评测。
+- 整步：每步的墙钟时间，含生成、old-policy、训练更新、权重同步；不含验证集评测。
 - 回复 token / s / GPU：每步全部回复 token ÷ 整步时间 ÷ GPU 数（只训练有梯度的样本时，也按全部回复 token 算）。
-- 留出集准确率：每步训练前在固定题集上采样评测，每题多个样本取平均。
+- 验证集准确率：每步训练前在固定题集上采样评测，每题多个样本取平均。
 - 训推差：k1、k3、|Δ| 的定义见上；只训练有梯度的样本、old-policy 也跳过时，只统计被训练的行。
 
 ## 故障与对策

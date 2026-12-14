@@ -7,9 +7,9 @@
 # 2K responses with thinking, temperature 0.8, lr 1e-6 constant, clip 0.2 / 0.28, no KL, BF16 rollout,
 # routing replayed from the rollout (R3). run_dsv41.sh fills in the model, data and NVMe paths.
 #
-# Measured (80 steps, held-out set of 256 problems x 4 samples at steps 0 / 40 / 80):
-#   this config                                  161.0 s a step (median), held-out 0.496 / 0.663 / 0.771
-#   + algorithm.skip_zero_advantage=true          ~153 s a step, held-out 0.492 / 0.674 / 0.764
+# Measured (80 steps, validation set of 256 problems x 4 samples at steps 0 / 40 / 80):
+#   this config                                  161.0 s a step (median), validation 0.496 / 0.663 / 0.771
+#   + algorithm.skip_zero_advantage=true          ~153 s a step, validation 0.492 / 0.674 / 0.764
 # A 10-step check of each on another pair of nodes: 167.5 s and 152.9 s (steps 3-10).
 #
 # What a node needs besides its 8 GPUs:
@@ -180,7 +180,7 @@ reward:
   shuffle: true
   shuffle_seed: 10086
 
-# The held-out set: 256 DAPO-Math problems kept out of the training stream, 4 samples each with the
+# The validation set: 256 DAPO-Math problems kept out of the training stream, 4 samples each with the
 # training's sampling, at step 0 and every 40 steps (prepare_data.py).
 val_dataset: "data/dsv41rl/dapo17k_heldout256.parquet"   # run_dsv41.sh: $VAL_FILE
 val_steps: 40

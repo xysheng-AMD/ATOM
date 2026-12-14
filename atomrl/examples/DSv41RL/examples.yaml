@@ -24,7 +24,7 @@
 # recorded, not judged, since a single step's k3 jumps 3-11x (0.0197 at the first example's step
 # 7, 0.0476 at the second's step 4, 0.0153 at the first's step 6) while its median stays put,
 # which leaves the train/rollout gap to mismatch/abs_diff. Their full run is 25 steps with
-# the 128-problem held-out evaluation before step 1 and after step 25. Both smokes pass through
+# the 128-problem validation before step 1 and after step 25. Both smokes pass through
 # run.sh on one node, 208.9 / 208.5 s and 117.9 / 117.8 s a step (two runs each, means of steps
 # 2-6). Routed-expert LoRA in
 # ATOM needs aiter's FlyDSL MoE stage 1 to take pre_act_hook; for an aiter without it, ATOM
@@ -140,7 +140,7 @@ examples:
       ATOM_AITER_FLYDSL_MOE_KERNELS: "{ex_dir}/aiter_patch/moe_kernels.py"
     notes: >-
       210.6 s a step (steps 2-6, three runs), 1.50x verl #8403's 315.6 s on 2 x 4 GB200;
-      held-out accuracy 0.512 -> 0.675 in 25 steps.
+      validation accuracy 0.512 -> 0.675 in 25 steps.
     smoke:
       config: configs/dapo_dsv41_flash_lora_routed_1node.yaml
       steps: 7
@@ -180,7 +180,7 @@ examples:
     env: *lora_env
     notes: >-
       algorithm.skip_zero_advantage=true; rollout_corr and k3 then cover the trained rows only.
-      117.5 s a step (steps 2-6, three runs), 2.69x verl #8403; held-out accuracy 0.515 -> 0.674
+      117.5 s a step (steps 2-6, three runs), 2.69x verl #8403; validation accuracy 0.515 -> 0.674
       in 25 steps.
     smoke:
       config: configs/dapo_dsv41_flash_lora_routed_zeroadv_1node.yaml
