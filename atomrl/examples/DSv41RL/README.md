@@ -254,6 +254,10 @@ Besides its 8 GPUs, each node needs:
   and written once a step (135.9 GB each way a GPU). A network file system will not keep up.
 - RDMA NICs for NCCL between the nodes. The weight sync stays inside each node.
 
+When a run starts right after the checkpoint was converted or copied, `run_dsv41.sh` first writes
+its pages back and drops them from the page cache; other large files left in the page cache slow
+the first step the same way.
+
 `site.2node.example.yaml` is a site file for two such nodes. The LoRA examples need one node.
 
 ## Preparing the data root

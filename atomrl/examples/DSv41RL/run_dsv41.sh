@@ -67,6 +67,28 @@ if ! grep -qs 'def tensor_model_parallel_all_reduce_add' "$_aiter_comm"; then
   export PYTHONPATH="$HERE/aiter_shim:$PYTHONPATH"
 fi
 
+# The full-parameter configs pin the experts' fp32 master in host memory (~1.1 TB a node) at the
+# first optimizer step. A checkpoint written just before the run (a conversion, a copy) can still
+# fill the page cache then, and the pinning waits on its reclaim: write the model's pages back and
+# drop them first. No root needed.
+if grep -q '^ *expert_optimizer_stream:' "$CONFIG"; then
+  sync
+  python3 - "$MODEL_PATH" <<'PY'
+import os, sys
+
+for d, _, files in os.walk(sys.argv[1]):
+    for f in files:
+        try:
+            fd = os.open(os.path.join(d, f), os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+PY
+fi
+
 # Two nodes: one Ray cluster, started from here so every raylet (and so every Ray worker) carries
 # the environment above. RAY_ROLE=head|worker starts that node's raylet and exits; driver runs the
 # trainer against the cluster. Unset: one node, the trainer starts its own Ray.
