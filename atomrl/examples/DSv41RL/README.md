@@ -313,14 +313,16 @@ switches, correctness checks and known failures for these runs.
 
 ## Failures and fixes
 
-- **A colocated run occasionally stops at the first old-policy forward.** The training ranks stop
-  in a device synchronize inside the first MoE layer while its expert-parallel all-to-all never
-  completes, and no GPU runs a kernel. It was seen in 4 of 54 runs: three in a row on one node
-  right after another 8-node job ended there, and one in the other 51. The cause is not known. All
-  four had ATOM's sleep release the KV pool, and the 15 runs that kept it all went through, but at
-  this rate the two cannot be told apart. All three configs keep the pool
-  (`engine_kwargs.sleep_keeps_kv_cache: true`, about 5 GB more a GPU), as the full-parameter config
-  always has. A run that stops this way can be stopped and started again.
+- **A run stalls in the first step's old-policy log-prob pass.** On the ROCm 7.2.4 / Transformer
+  Engine 2.15 image, DeepSeek-V4.1's MoE expert grouped GEMM defaults to hipBLASLt's Stream-K
+  kernels, which can deadlock there: a few workgroups on one rank never leave the Stream-K fixup
+  wait, the other ranks block in the MoE all-to-all, and the job stalls without an error (8 of 69
+  single-node LoRA runs). `run_dsv41.sh` therefore defaults to `NVTE_USE_GROUPED_GEMM_TRITON=1`,
+  which moves the grouped GEMM to Transformer Engine's Triton kernel so the Stream-K kernel is never
+  launched; no run has stalled since (34 runs), profiles show the Stream-K kernel no longer runs,
+  and step time stays within about 1% on both LoRA configurations. The full-parameter
+  configuration shares the GEMM path and the default. The setting applies to BF16 training with
+  `gradient_accumulation_fusion` off, which is how DeepSeek-V4.1 trains.
 
 ## Differences from verl and Miles
 

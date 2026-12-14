@@ -14,6 +14,7 @@ Settings are the ones in the example configurations
 | `ATOM_TOKEN_GRAPH_SIZES` | empty (full-parameter) | Skips prefill token-graph capture, where wake-ups hung (see Failures) |
 | `ATOM_UTILITY_TIMEOUT_S` | 900 (default 300) | Two-node re-capture at a wake-up can exceed 300 s and lose the job; a wake-up that really hangs still fails within 15 minutes |
 | `ATOMRL_DISABLE_CUSTOM_AR` | 0 | AtomRL turns ATOM's custom all-reduce on only when this is 0; ATOM rebuilds the communicator at every sleep so it no longer leaks |
+| `NVTE_USE_GROUPED_GEMM_TRITON` | 1 (`run_dsv41.sh`'s default) | Transformer Engine's MoE grouped GEMM on Triton: hipBLASLt's Stream-K grouped GEMM can deadlock in the first step's log-prob pass (see Failures) |
 | `ATOM_NATIVE_GROUP32_BF16` | 1 (full-parameter; default 0) | Serves the dense layers in BF16 so the full sync is a copy, as Miles does |
 | `ATOM_AITER_FLYDSL_MOE_KERNELS` | the example's `aiter_patch/moe_kernels.py` (routed-expert LoRA, when aiter lacks the hook; it loads `silu_and_mul_fq.py` from the same directory) | Lets the LoRA delta enter the FP4 MoE before the activation |
 | `FLYDSL_RUNTIME_CACHE_DIR` | a writable directory | The image's precompiled FlyDSL cache is owned by root |
@@ -50,7 +51,7 @@ Settings are the ones in the example configurations
 | tensor / expert parallel | `atom_cfg.tensor_parallel_size` 4, `engine_kwargs.enable_expert_parallel` true (2 replicas on 8 GPUs) | `atom_cfg.tensor_parallel_size` 8, `atom_cfg.expert_parallel_size` 8 (one engine per node) |
 | `vllm_cfg.max_num_seqs` | 512 (each replica takes its whole batch at once) | 64 |
 | `atom_cfg.gpu_memory_utilization` | 0.86 (0.85 runs out of KV with the routed adapters; 0.90 without expert parallel) | 0.556 with the KV cache resident |
-| `engine_kwargs.sleep_keeps_kv_cache` | true (the pool kept; the few runs that stopped at the first old-policy forward had all released it) | true |
+| `engine_kwargs.sleep_keeps_kv_cache` | true, as in the full-parameter config | true |
 | `engine_kwargs.allocate_weights_on_sync` | — | true |
 | `engine_kwargs.lora_config` | rank 32, alpha 32, same targets as training | — |
 | KV | `kv_cache_dtype` bf16, `index_cache_dtype` fp8, block 16, no prefix caching | same |
@@ -108,7 +109,7 @@ Settings are the ones in the example configurations
 | One node re-captures much slower than the other | Host memory pressure: the model files sit in the page cache | Evict them after loading |
 | Single-node LoRA without sleep fails with RCCL out of resources | Not enough memory for both | Sleep ATOM between phases |
 | Trainer OOM after turning on expert parallel in ATOM | ATOM turned the freed weight memory into KV, which stays during training | Lower `gpu_memory_utilization`; count the per-slot state pool |
-| A colocated run stops at the first old-policy forward: the training ranks stop in a device synchronize inside the first MoE layer, its expert-parallel all-to-all never completes, no GPU runs a kernel | Unknown; 4 of 54 runs, 3 of them in a row on one node right after another 8-node job ended there; all 4 had released the KV pool, the 15 runs that kept it went through, too few to tell apart | Keep `engine_kwargs.sleep_keeps_kv_cache: true` (about 5 GB a GPU); stop the run and start it again |
+| A run stalls in the first step's old-policy log-prob pass, without an error: on one rank a few workgroups of hipBLASLt's Stream-K grouped GEMM never leave the Stream-K fixup wait, the other ranks block in the MoE all-to-all | hipBLASLt's Stream-K kernels for the MoE experts' grouped GEMM deadlock (ROCm 7.2.4 / Transformer Engine 2.15; 8 of 69 single-node LoRA runs) | `NVTE_USE_GROUPED_GEMM_TRITON=1`, `run_dsv41.sh`'s default: the grouped GEMM runs on Triton and the Stream-K kernel is never launched (34 runs since, none stalled; step time within about 1%). Applies to BF16 with `gradient_accumulation_fusion` off |
 | Importance weights wrong at temperature ≠ 1 | Rollout scored sampled tokens at temperature 1, the trainer at the sampling temperature | Score at the sampling temperature on both sides |
 | Two identical training forwards differ | `topk` ties are non-deterministic in this torch | Break ties by the smaller index |
 | `torch.compile` fails | Inductor calls `nvcc` (permission) and emits `libdevice.fma`, missing in this Triton | Use hand-written Triton kernels |

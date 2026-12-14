@@ -205,11 +205,12 @@ skill `atomrl-dsv41-rl`（`atomrl/.claude/skills/atomrl-dsv41-rl/`）讲这些�
 
 ## 故障与对策
 
-- **同卡运行偶尔停在第一个 old-policy 前向。** 训练 rank 都停在第一个 MoE 层里的设备同步上，专家并行的 all-to-all 一直没有
-  完成，所有 GPU 上都没有 kernel 在跑。54 次运行里见到 4 次：3 次在同一台节点上、紧跟另一个 8 机作业在那里结束之后连续发生，
-  另外 51 次里 1 次。原因不明。这 4 次都是 ATOM 睡眠时释放了 KV 池，保留 KV 池的 15 次都跑过了，但在这个频率下分不出两者的
-  差别。三份配置都保留 KV 池（`engine_kwargs.sleep_keeps_kv_cache: true`，每卡多占约 5 GB），和全参配置一直以来一样。遇到这种
-  情况，停掉重跑即可。
+- **运行停在第一步的 old-policy log-prob 前向。** 在 ROCm 7.2.4 / Transformer Engine 2.15 的镜像上，DeepSeek-V4.1 训练端 MoE
+  专家的 grouped GEMM 默认由 hipBLASLt 的 Stream-K kernel 执行，偶尔会在这里死锁：一个 rank 上该 kernel 的少数工作组停在 Stream-K
+  的 fixup 等待里不再退出，其余 rank 在 MoE all-to-all 里等它，作业不报错地停住（单机 LoRA 69 次运行中 8 次）。因此
+  `run_dsv41.sh` 默认设 `NVTE_USE_GROUPED_GEMM_TRITON=1`，grouped GEMM 改由 Transformer Engine 的 Triton kernel 执行，不再调用
+  Stream-K kernel；此后 34 次运行没有停住，profile 里也不再出现这个 kernel，两个 LoRA 配置的每步耗时变化约 1%。全参配置走同一条
+  GEMM 路径，默认值相同。这个设置只在 BF16 训练且关闭 `gradient_accumulation_fusion` 时生效，DeepSeek-V4.1 正是如此。
 
 ## 和对方的差别
 

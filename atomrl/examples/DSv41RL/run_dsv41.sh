@@ -44,6 +44,9 @@ fi
 # 4, not 8: at 8 a colocated ATOM and the training ranks open more hardware queues a GPU than the
 # scheduler maps at once, and its time slicing suspends the training kernels about 30% of the time.
 export GPU_MAX_HW_QUEUES=4
+# Transformer Engine's grouped GEMM on Triton: hipBLASLt's Stream-K grouped GEMM (the MoE experts') can
+# spin forever in its fixup in the first step's log-prob pass.
+export NVTE_USE_GROUPED_GEMM_TRITON="${NVTE_USE_GROUPED_GEMM_TRITON:-1}"
 # Expandable segments stay off: hipMemRelease regressed on ROCm 7.2.
 unset PYTORCH_CUDA_ALLOC_CONF
 export HIP_FORCE_DEV_KERNARG=1 HSA_NO_SCRATCH_RECLAIM=1 CUDA_DEVICE_MAX_CONNECTIONS=1 ATOMRL_DISABLE_CUSTOM_AR=0
