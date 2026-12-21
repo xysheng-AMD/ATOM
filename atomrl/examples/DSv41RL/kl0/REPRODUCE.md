@@ -23,6 +23,10 @@ python3 -I collapse/rep_tf.py judge data/collapse/TF1.log data/collapse/TF2.log 
 python3 -I collapse/rep_tf3.py side data/collapse/TF1.log data/collapse/TF2.log data/collapse/TF3.log p2
 python3 -I collapse/rep_tf.py selftest
 python3 -I collapse/rep_tf3.py selftest
+python3 -I collapse/rep_tm.py report data/collapse/FPLAIN1.log fplain FPLAIN1   # section 6, uninterrupted controls
+python3 -I collapse/rep_tm.py report data/collapse/FPLAIN2.log fplain FPLAIN2
+python3 -I collapse/rep_tm.py report data/collapse/TPLAIN1.log tplain TPLAIN1
+python3 -I collapse/cal_fplain.py data/collapse/FPLAIN1.log data/collapse/FPLAIN1-cal.log
 ```
 
 ## Scripts
@@ -39,15 +43,20 @@ python3 -I collapse/rep_tf3.py selftest
 | `repro/collapse/cmpc.py`, `summn2.py` | judge and 100-step summary of the standard-configuration collapse study (T and F arms) |
 | `repro/collapse/cal_f2.py` | F2's measured-entropy calibration: proxy bias from the two-step standard resume after step 100, `E_cal` against the collapse line |
 | `repro/collapse/rep_tf.py`, `rep_tf3.py` | T+F arm: per-run class, merge and answer of the two judged runs (`judge`), the third report-only run (`side`); `selftest` re-derives the T / F / k100 / s100 classes from `data/collapse` |
+| `repro/collapse/rep_tm.py` | uninterrupted controls of the T and F arms (TPLAIN / FPLAIN, 0 -> 100 without a resume): gates, the class by `rep_tf.py`'s rules, the resumed runs' windows next to it (`VS_RESUMED`) |
+| `repro/collapse/cal_fplain.py` | FPLAIN1's measured-entropy calibration, as `cal_f2.py` (plus a check that the proxy equals `rep_tm.py`'s) |
 | `repro/collapse/f_delay.py` | F arm: onset step of F1 and F2 by three readings (proxy, k3, grad norm) |
 | `repro/collapse/extract_lines.py` | reduces a `train.log` to the lines the collapse scripts read (how `data/collapse/*.log` were made) |
 | `repro/collapse/headlogits_detach.patch` | needed to run the T+F arm (`git apply` it first): DeepSeek-V4.1's head returns `HeadLogits`, which `force_on_policy_ratio` must detach |
 | `repro/evid/sitecustomize.py` | evidence hook loaded with `EVID=1` (module origins, bindings, switches, per-step parameter checksums) |
 
 `tally.py`, `review.py`, `summary64.py`, `split_check.py`, `parity_check.py`, `j25.py`, `j100.py`, `cmp25.py`,
-`cmp100.py`, `cmpc.py`, `cal_f2.py`, `rep_tf.py` and `rep_tf3.py` are the scripts the reported runs were judged with,
-pinned before the runs. Their logic is unchanged; only paths, run names, the self-tests' synthetic run names and
-comments / docstrings (references to internal notes removed) changed, and one report-only label in `cmp25.py`.
+`cmp100.py`, `cmpc.py`, `cal_f2.py`, `cal_fplain.py`, `rep_tf.py`, `rep_tf3.py` and `rep_tm.py` are the scripts the
+reported runs were judged with, pinned before the runs. Their logic is unchanged; only paths, run names, the self-tests'
+synthetic run names and comments / docstrings (references to internal notes removed) changed, and one report-only label in
+`cmp25.py`. `rep_tm.py` keeps only the pinned judge's report of the two control variants: its other variants (mechanism
+arms not in the report), joint reading, switch gate and self-test (which needs reference runs not committed) are left out;
+its config-load gate reads `data/collapse/cfgcheck-plain.out`, an excerpt of the check's output.
 `cal_f2.py` checks the SHA-256 of the committed `cmpc.py` it imports. The four summary scripts, `f_delay.py` and
 `extract_lines.py` are new and read only the records in `repro/data/`.
 
@@ -61,6 +70,9 @@ comments / docstrings (references to internal notes removed) changed, and one re
 | `collapse/T1`, `T2` (+ `-cont`) | `STANDARD=1 LONG=1 STEPS=100` with `EXTRA_OVERRIDE='quantization.rollout_correction.rollout_is=token'` (token-level IS, cap `rollout_is_threshold: 2.0`); steps 71-100 resumed from the step-70 checkpoint | callbacks / eval lines |
 | `collapse/F1`, `F2` (+ `-cont`; F2's steps 71-100 are `-cont2`) | `STANDARD=1 NO_TRACE=1 LONG=1 STEPS=100` with `EXTRA_OVERRIDE='algorithm.old_log_prob_from_update=true'` (PPO ratio pinned to 1); steps 71-100 resumed from the step-70 checkpoint | callbacks / eval lines |
 | `collapse/F1-cal`, `F2-cal` | F1's step-70 / F2's step-100 checkpoint resumed for a few steps with the standard configuration (`STANDARD=1`, no override), which logs entropy: F1-cal steps 71-74, F2-cal steps 101-102 | callbacks lines |
+| `collapse/TPLAIN1` | as T, from step 0 to 100 without a resume | callbacks (+ `timing_s/gen`) / eval / trace-count lines (`extract_lines.py --key timing_s/gen --trace`) |
+| `collapse/FPLAIN1`, `FPLAIN2` | as F, from step 0 to 100 without a resume | as TPLAIN1 |
+| `collapse/FPLAIN1-cal` | FPLAIN1's step-100 checkpoint resumed for steps 101-102 with the standard configuration | callbacks lines |
 | `collapse/TF1`, `TF2`, `TF3` | `git apply repro/collapse/headlogits_detach.patch`, then `STANDARD=1 NO_TRACE=1 LONG=1 STEPS=100` with `EXTRA_OVERRIDE='algorithm.force_on_policy_ratio=true quantization.rollout_correction.rollout_is=token'`; uninterrupted to step 100; TF1 / TF2 judged, TF3 report only | callbacks / eval lines |
 
 For a new run: `bash repro/parity/audit.sh <run> [<standard run>] [steps]`, then for 25 / 100 steps
@@ -137,6 +149,7 @@ config.
 | both runs collapsed by step 100; the second, on the line (proxy), calibrated by two measured steps to ~0.18 (low side), line 0.26 | `summn2.py` (F1+x proxy 91-100 0.1903; F2+y 0.2622, the line `cmpc.P_COL` 0.26); `collapse/cal_f2.py` on F2-cont2 + F2-cal (bias B of the proxy at steps 101-102, `E_cal = P_y + B`; `E_trend` report only) | `F2Y P_proxy91-100=0.2622`; `E_cal=0.1830`; `VERDICT COLLAPSE_100 (calibrated) E_cal=0.1830 line=0.26 margin=-0.0770` |
 | token-level IS (T), cap 2: no collapse, entropy rises, validation below KL=0 | `summn2.py` `ENT` and `VAL` of T1+x / T2+x (cap: `rollout_is_threshold: 2.0` in the config); KL=0 validation from `k100-*` | T 91-100 entropy 1.7855 / 1.1363; VAL 80/90/100 0.7500/0.7012/0.6943 and 0.7471/0.7334/0.7354 vs k100 ~0.80-0.81 |
 | both together (T+F), three uninterrupted runs, all stable at step 100: entropy 91-100 0.37-0.39 (KL=0 0.36-0.38), reward 0.73-0.75 (KL=0 0.744), validation comparable | `collapse/rep_tf.py judge` on TF1 / TF2 (pre-registered answer), `collapse/rep_tf3.py side` adds TF3; `ENT` / `ACC` 91-100 and `VAL` lines (`VAL` marks each of 80/90/100 against the k100 mean: `vs k100 ~`; `VALCAVEAT` 0 below it by > 2se); KL=0 reward 0.744 is printed in the `ACC` line, KL=0 entropy is `summn2.py`'s k100-1 / k100-2 `ENT` 91-100 | TF1 ENT 0.3868, ACC 0.7385, VAL 80/90/100 0.8027/0.8184/0.8145; TF2 0.3881, 0.7470, 0.7949/0.8213/0.8115; TF3 0.3746, 0.7343, 0.8047/0.8145/0.7949; each `NO_COLLAPSE_100` `STABLE`; `MERGE STABLE n=2`, `ANSWER YES_LIKE_K100`, `THIRD TF3 key=STABLE consistent (n=3 same key)`; k100 ENT 91-100 0.3782 / 0.3631 |
+| uninterrupted controls: ratio pinned to 1 collapses in both runs (one ~0.17 after calibration, the other proxy ~0.08); token-level IS alone does not collapse but its entropy rises (steps 91-100 1.28); same class as the resumed runs | `collapse/rep_tm.py report` on FPLAIN1 / FPLAIN2 / TPLAIN1 (each `GATE ok`, `VALID`, one segment; `VS_RESUMED` puts F1+x / F2+y and T1+x / T2+x beside it); `collapse/cal_fplain.py` on FPLAIN1 + FPLAIN1-cal (the proxy of FPLAIN1 is on the line: `PARTIAL_100` before calibration) | FPLAIN1 `CLASS PARTIAL_100 proxyE91-100=0.271817`, then `E_cal=P_fp+B=0.1716` (B -0.1002, n=2), `VERDICT COLLAPSE_100 (calibrated) E_cal=0.1716 line=0.26 margin=-0.0884`; FPLAIN2 `CLASS COLLAPSE_100 proxyE91-100=0.078760` (uncalibrated); TPLAIN1 `CLASS NO_COLLAPSE_100 RISING_S RISING E91-100=1.281343 S81-100=+0.031529` |
 | hipBLASLt: wrong results under concurrency, 8%-87% in the single-card minimal reproducer; +0.3% GPU time for isolating it | minimal reproducer and its report to hipBLASLt (not in this repository); the isolation and its self-check are `runtime/slot_vjp.py` and `selfcheck/` | — |
 | periodic spot checks passed once on each of two nodes | spot-check replay of a recorded input (not committed) | — |
 | 33.6 GiB a card | as in section 3 | needs a new run; `train.log` not committed |
