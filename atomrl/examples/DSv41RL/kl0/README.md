@@ -10,6 +10,11 @@ Status: an experimental configuration, not the AtomRL default. Validated for LoR
 attention, shared expert, routed experts) on one node of 8 MI355X with the image
 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b`; full-parameter training is not covered.
 
+The measured runs loaded this code as layered overlays on the tree; here the overlays are folded into direct edits of
+the repository files and compared with the run's files by AST (the intended differences are listed in
+[`REPRODUCE.md`](REPRODUCE.md)). This committed form has not yet been run end to end on GPUs: run the 4-step
+check and `repro/parity/audit.sh` below before relying on it.
+
 ## Running
 
 Inside the image, with this checkout mounted, the data root prepared as in [`../README.md`](../README.md)
