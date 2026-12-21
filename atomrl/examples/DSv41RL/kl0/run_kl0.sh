@@ -18,10 +18,11 @@
 #                VAL_EVERY=25 CKPT=0)
 #   STANDARD     1 = the standard configuration on the same code, for the comparisons: the original config
 #                (../configs/dapo_dsv41_flash_lora_routed_1node.yaml), none of the KL=0 switches, no native build or
-#                self-check; the trace is still written so the mismatch can be measured [0]
+#                self-check; the trace is still written so repro/ can measure the mismatch [0]
 #   KL_TRACE     per-rank log-prob trace for the parity check [$RUN_DIR/trace]. Always on: every validated run had it,
 #                and the trainer releases the per-step cache of frozen experts at the trace's step end
-# Writes $RUN_DIR/train.log, trace/, selfcheck/ and exit (`exit=<rc>`).
+#   EVID         1 = also load repro/evid (module / parameter-checksum records the 25- and 100-step judges read) [0]
+# Writes $RUN_DIR/train.log, trace/, selfcheck/, evid/ (EVID=1) and exit (`exit=<rc>`); repro/ audits that directory.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EX="$(dirname "$HERE")"
@@ -58,6 +59,11 @@ fi
 export KL_TRACE="${KL_TRACE:-$RUN_DIR/trace}"
 mkdir -p "$KL_TRACE"
 export PYTHONPATH="$RT${PYTHONPATH:+:$PYTHONPATH}"
+if [ "${EVID:-0}" = 1 ] && [ "${STANDARD:-0}" != 1 ]; then
+  export KL_C37_EVID="$RUN_DIR/evid" KL_C37_LOG="$RUN_DIR/evid"
+  mkdir -p "$KL_C37_EVID"
+  export PYTHONPATH="$HERE/repro/evid:$PYTHONPATH"
+fi
 
 over="policy.train_global_batch_size=1024 policy.gen_batch_size=128 policy.training.megatron_cfg.enable_dynamic_batch=true"
 if [ "${LONG:-0}" = 1 ]; then
