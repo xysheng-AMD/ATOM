@@ -99,7 +99,14 @@ def _score_rows(logits, rows, ids, k):
     optional snapshots. Only compact probabilities/candidates leave scoring.
     """
     selected = logits[rows].float()
-    normalizer = torch.logsumexp(selected, dim=-1)
+    import os
+
+    if os.environ.get("KL_EXACT") == "1":
+        from kl_normalizer import normalizer as logz
+
+        normalizer = logz(selected)
+    else:
+        normalizer = torch.logsumexp(selected, dim=-1)
     token_logits = selected.gather(-1, ids[:, None]).squeeze(-1)
     ranks = (selected > token_logits[:, None]).sum(-1).to(torch.int32) + 1
     values = (token_logits - normalizer)[:, None]

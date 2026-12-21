@@ -2519,6 +2519,35 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 "swiglu_limit": getattr(layer, "swiglu_limit", 10.0),
             }
 
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            if (
+                self.fused_experts is not None
+                or use_triton_now
+                or herd_topk
+                or x_scale is not None
+                or apply_router_weight_on_input
+            ):
+                raise RuntimeError("Unexpected routing implementation")
+            if hasattr(layer, "lora_gate_up_A"):
+                from frozen.active_deterministic import (
+                    fused_moe_with_adapters as exact_moe,
+                )
+            else:
+                from frozen.deterministic import fused_moe_deterministic as exact_moe
+            return exact_moe(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                expert_mask=layer.expert_mask,
+                num_local_tokens=scheduled_tokens_gpu,
+                swiglu_limit=moe_extra_args["swiglu_limit"],
+                interleaved=self.is_guinterleave,
+                hidden_pad=self.hidden_pad,
+                intermediate_pad=self.intermediate_pad or 0,
+            )
         if routed_lora_active(layer):
             if self.fused_experts is not None or use_triton_now or herd_topk:
                 raise NotImplementedError(
