@@ -123,6 +123,47 @@ examples:
       stall_min: 30
       overrides: [algorithm.skip_zero_advantage=true]
 
+  - id: dsv41-flash-fullparam-milesd22-2node
+    title: "As dsv41-flash-fullparam-2node on Miles' public DSv4.1 convergence example: its problems, order and scorer, 81 steps"
+    tier: t2
+    status: unvalidated
+    nodes: 2
+    needs: [rdma]
+    env:
+      <<: *fullparam_env
+      TRAIN_FILE: "{data_root}/data/dsv41rl/miles_d22_train.parquet"
+      VAL_FILE: "{data_root}/data/dsv41rl/miles_d22_heldout.parquet"
+    requires:
+      - models/DeepSeek-V4.1-Flash-bf16experts
+      - megatron_dsv4/megatron
+      - data/dsv41rl/miles_d22_train.parquet
+      - data/dsv41rl/miles_d22_heldout.parquet
+    notes: >-
+      The full-parameter example with only the problems, their order and the scorer changed to those of
+      Miles' convergence example (Miles docs, DeepSeek-V4.1 Flash, section 5): Miles' dapo-math-17k prompts
+      in the order Miles' --rollout-shuffle gives them (seed 42), read in order (reward.shuffle=false), and
+      reward.scorer=miles_math (sympy and pylatexenc must be importable where the scorer runs). Make the two
+      parquets with tools/prepare_miles_d22.py from Miles' dapo-math-17k.jsonl and the DAPO-Math split
+      (`prepare`). The held-out set is AtomRL's 256 problems in Miles' wording less the 20 among Miles'
+      first 81 x 16. Two 81-step runs: training accuracy 0.538 -> 0.841 and 0.533 -> 0.813 (means of
+      steps 1-5 and 77-81), 140.3 / 142.6 s a step (medians); report/miles-mi355x.zh.md (section 3)
+      compares them with Miles.
+    smoke:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 10
+      timeout_min: 90
+      stall_min: 30
+      env: {VAL_FILE: ""}
+      overrides: [val_before_train=false, val_steps=0, reward.scorer=miles_math, reward.shuffle=false]
+      checks:
+        last_step: true
+    full:
+      config: configs/grpo_dsv41_flash_fullparam_2node.yaml
+      steps: 81
+      timeout_min: 420
+      stall_min: 30
+      overrides: [reward.scorer=miles_math, reward.shuffle=false]
+
   # ---- LoRA, one node ----
   - id: dsv41-flash-lora-routed-1node
     aliases: ["L1"]
