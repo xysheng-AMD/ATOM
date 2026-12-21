@@ -27,6 +27,15 @@ python3 -I collapse/rep_tm.py report data/collapse/FPLAIN1.log fplain FPLAIN1   
 python3 -I collapse/rep_tm.py report data/collapse/FPLAIN2.log fplain FPLAIN2
 python3 -I collapse/rep_tm.py report data/collapse/TPLAIN1.log tplain TPLAIN1
 python3 -I collapse/cal_fplain.py data/collapse/FPLAIN1.log data/collapse/FPLAIN1-cal.log
+python3 -I collapse/rep_tm.py report data/collapse/TC10-1.log c10 TC10-1      # section 6, mechanism arms
+python3 -I collapse/rep_tm.py report data/collapse/TC10-2.log c10 TC10-2
+python3 -I collapse/rep_tm.py report data/collapse/TSYM1.log sym TSYM1
+python3 -I collapse/rep_tm.py report data/collapse/TLR1.log lr TLR1
+python3 -I collapse/rep_tm.py report data/collapse/TLOW1.log low TLOW1
+python3 -I collapse/rep_tm.py report data/collapse/TNOCLIP1.log noclip TNOCLIP1
+python3 -I collapse/rep_tm.py judge YES_LIKE_K100 c10=data/collapse/TC10-1.log@m1 low=data/collapse/TLOW1.log@m1 \
+    noclip=data/collapse/TNOCLIP1.log@m3 lr=data/collapse/TLR1.log@m2 sym=data/collapse/TSYM1.log@m1
+python3 -I collapse/ref_bands.py
 ```
 
 ## Scripts
@@ -43,7 +52,8 @@ python3 -I collapse/cal_fplain.py data/collapse/FPLAIN1.log data/collapse/FPLAIN
 | `repro/collapse/cmpc.py`, `summn2.py` | judge and 100-step summary of the standard-configuration collapse study (T and F arms) |
 | `repro/collapse/cal_f2.py` | F2's measured-entropy calibration: proxy bias from the two-step standard resume after step 100, `E_cal` against the collapse line |
 | `repro/collapse/rep_tf.py`, `rep_tf3.py` | T+F arm: per-run class, merge and answer of the two judged runs (`judge`), the third report-only run (`side`); `selftest` re-derives the T / F / k100 / s100 classes from `data/collapse` |
-| `repro/collapse/rep_tm.py` | uninterrupted controls of the T and F arms (TPLAIN / FPLAIN, 0 -> 100 without a resume): gates, the class by `rep_tf.py`'s rules, the resumed runs' windows next to it (`VS_RESUMED`) |
+| `repro/collapse/rep_tm.py` | mechanism arms of the T arm (TC10, TLOW, TNOCLIP, TSYM, TLR: each the T arm with one change) and the uninterrupted controls of the T and F arms (TPLAIN / FPLAIN, 0 -> 100 without a resume): gates, windows, class (controls: by `rep_tf.py`'s rules, with the resumed runs' windows next to it, `VS_RESUMED`), the pre-registered sentence (`SAY`); `judge` reads the arms jointly given the T+F answer |
+| `repro/collapse/ref_bands.py` | the arms' reference bands: entropy at steps 61-70 of T1 / T2 and of the five KL=0 100-step runs, and the step-70 validation means |
 | `repro/collapse/cal_fplain.py` | FPLAIN1's measured-entropy calibration, as `cal_f2.py` (plus a check that the proxy equals `rep_tm.py`'s) |
 | `repro/collapse/f_delay.py` | F arm: onset step of F1 and F2 by three readings (proxy, k3, grad norm) |
 | `repro/collapse/extract_lines.py` | reduces a `train.log` to the lines the collapse scripts read (how `data/collapse/*.log` were made) |
@@ -54,9 +64,10 @@ python3 -I collapse/cal_fplain.py data/collapse/FPLAIN1.log data/collapse/FPLAIN
 `cmp100.py`, `cmpc.py`, `cal_f2.py`, `cal_fplain.py`, `rep_tf.py`, `rep_tf3.py` and `rep_tm.py` are the scripts the
 reported runs were judged with, pinned before the runs. Their logic is unchanged; only paths, run names, the self-tests'
 synthetic run names and comments / docstrings (references to internal notes removed) changed, and one report-only label in
-`cmp25.py`. `rep_tm.py` keeps only the pinned judge's report of the two control variants: its other variants (mechanism
-arms not in the report), joint reading, switch gate and self-test (which needs reference runs not committed) are left out;
-its config-load gate reads `data/collapse/cfgcheck-plain.out`, an excerpt of the check's output.
+`cmp25.py`. `rep_tm.py` leaves out the pinned judge's first-3-steps switch gate (a launch-time check) and its self-test
+(which needs reference runs and per-step keys not committed); its config-load gate reads `data/collapse/cfgcheck-tm.out`,
+an excerpt of the check's output, and `judge` takes any machine label after `@` (used only to say whether two arms ran on
+the same machine).
 `cal_f2.py` checks the SHA-256 of the committed `cmpc.py` it imports. The four summary scripts, `f_delay.py` and
 `extract_lines.py` are new and read only the records in `repro/data/`.
 
@@ -73,6 +84,8 @@ its config-load gate reads `data/collapse/cfgcheck-plain.out`, an excerpt of the
 | `collapse/TPLAIN1` | as T, from step 0 to 100 without a resume | callbacks (+ `timing_s/gen`) / eval / trace-count lines (`extract_lines.py --key timing_s/gen --trace`) |
 | `collapse/FPLAIN1`, `FPLAIN2` | as F, from step 0 to 100 without a resume | as TPLAIN1 |
 | `collapse/FPLAIN1-cal` | FPLAIN1's step-100 checkpoint resumed for steps 101-102 with the standard configuration | callbacks lines |
+| `collapse/TC10-1`, `TC10-2`, `TLOW1`, `TNOCLIP1`, `TSYM1`, `TLR1` | the T arm's 70-step run (`STANDARD=1 LONG=1 STEPS=70`, `EXTRA_OVERRIDE='quantization.rollout_correction.rollout_is=token'`, trace on) plus one change, from step 0 without a resume: TC10 `quantization.rollout_correction.rollout_is_threshold=10.0`; TLOW `...rollout_is_threshold=0.5_10.0`; TNOCLIP `algorithm.dapo.clip_ratio_low=1.0 algorithm.dapo.clip_ratio_high=1000.0`; TSYM `algorithm.dapo.clip_ratio_high=0.2`; TLR `policy.learning_rate=1.5e-5` and `STEPS=100`. TC10-1, TLOW1 and TSYM1 ran on one machine, TC10-2 and TLR1 on a second, TNOCLIP1 on a third | callbacks lines with the IS / length / perplexity / timing keys `rep_tm.py` reads (`extract_lines.py --key ... --trace`), eval and trace-count lines |
+| `collapse/k100-3`, `k100-4`, `k100-5` | three more KL=0 100-step runs as `run100/k100-*` (only references for the mechanism arms: entropy band and step-70 validation mean) | callbacks / eval lines (like `k100-1`, `-2`, `s100-*`: `extract_lines.py` output without the added segment header) |
 | `collapse/TF1`, `TF2`, `TF3` | `git apply repro/collapse/headlogits_detach.patch`, then `STANDARD=1 NO_TRACE=1 LONG=1 STEPS=100` with `EXTRA_OVERRIDE='algorithm.force_on_policy_ratio=true quantization.rollout_correction.rollout_is=token'`; uninterrupted to step 100; TF1 / TF2 judged, TF3 report only | callbacks / eval lines |
 
 For a new run: `bash repro/parity/audit.sh <run> [<standard run>] [steps]`, then for 25 / 100 steps
@@ -150,6 +163,7 @@ config.
 | token-level IS (T), cap 2: no collapse, entropy rises, validation below KL=0 | `summn2.py` `ENT` and `VAL` of T1+x / T2+x (cap: `rollout_is_threshold: 2.0` in the config); KL=0 validation from `k100-*` | T 91-100 entropy 1.7855 / 1.1363; VAL 80/90/100 0.7500/0.7012/0.6943 and 0.7471/0.7334/0.7354 vs k100 ~0.80-0.81 |
 | both together (T+F), three uninterrupted runs, all stable at step 100: entropy 91-100 0.37-0.39 (KL=0 0.36-0.38), reward 0.73-0.75 (KL=0 0.744), validation comparable | `collapse/rep_tf.py judge` on TF1 / TF2 (pre-registered answer), `collapse/rep_tf3.py side` adds TF3; `ENT` / `ACC` 91-100 and `VAL` lines (`VAL` marks each of 80/90/100 against the k100 mean: `vs k100 ~`; `VALCAVEAT` 0 below it by > 2se); KL=0 reward 0.744 is printed in the `ACC` line, KL=0 entropy is `summn2.py`'s k100-1 / k100-2 `ENT` 91-100 | TF1 ENT 0.3868, ACC 0.7385, VAL 80/90/100 0.8027/0.8184/0.8145; TF2 0.3881, 0.7470, 0.7949/0.8213/0.8115; TF3 0.3746, 0.7343, 0.8047/0.8145/0.7949; each `NO_COLLAPSE_100` `STABLE`; `MERGE STABLE n=2`, `ANSWER YES_LIKE_K100`, `THIRD TF3 key=STABLE consistent (n=3 same key)`; k100 ENT 91-100 0.3782 / 0.3631 |
 | uninterrupted controls: ratio pinned to 1 collapses in both runs (one ~0.17 after calibration, the other proxy ~0.08); token-level IS alone does not collapse but its entropy rises (steps 91-100 1.28); same class as the resumed runs | `collapse/rep_tm.py report` on FPLAIN1 / FPLAIN2 / TPLAIN1 (each `GATE ok`, `VALID`, one segment; `VS_RESUMED` puts F1+x / F2+y and T1+x / T2+x beside it); `collapse/cal_fplain.py` on FPLAIN1 + FPLAIN1-cal (the proxy of FPLAIN1 is on the line: `PARTIAL_100` before calibration) | FPLAIN1 `CLASS PARTIAL_100 proxyE91-100=0.271817`, then `E_cal=P_fp+B=0.1716` (B -0.1002, n=2), `VERDICT COLLAPSE_100 (calibrated) E_cal=0.1716 line=0.26 margin=-0.0884`; FPLAIN2 `CLASS COLLAPSE_100 proxyE91-100=0.078760` (uncalibrated); TPLAIN1 `CLASS NO_COLLAPSE_100 RISING_S RISING E91-100=1.281343 S81-100=+0.031529` |
+| mechanism arms (all inferred, n=1 unless noted): IS cap 2 -> 10 on two machines, entropy rises as in T; PPO clip upper bound 0.28 -> 0.2 (symmetric): no rise (steps 61-70 0.375; KL=0 0.34-0.40), validation 0.80 at step 70; learning rate halved: rises in proportion, leaning to gradual accumulation; clip removed: invalid by its pre-set gate | `collapse/rep_tm.py report` per arm (`CLASS`, `VAL`, `SAY`), `judge` for the joint reading; references (T 0.70-0.73, KL=0 0.34-0.40 at steps 61-70) from `collapse/ref_bands.py` | TC10-1 `CLASS T_LIKE group=没变 E61-70=0.751500 S51-70=+0.010561`; TC10-2 `CLASS T_LIKE ... E61-70=0.609368 S51-70=+0.006162 NEAR[E~0.6 S~+0.0060]`; TSYM1 `CLASS K_LIKE group=减弱 E61-70=0.375319 S51-70=-0.001562`, `R 0.971`, `VAL ... 70:0.8027`; TLR1 `CLASS LINEAR group=- E91-100=0.532648 S81-100=+0.002949 DISCORDANT`; TLOW1 `CLASS RISE_FASTER group=更快 E61-70=0.886479` (judge: `JOINT_41 TLOW-TC10 ΔE=+0.134979 ΔS=+0.008986 -> 更快`); TNOCLIP1 `GATE TNOCLIP1 G5 pg_clipfrac = 0 fails at [37, 68]`, `VALID TNOCLIP1 INVALID`; ref_bands `BAND T E61-70 0.6985-0.7318`, `BAND k100 E61-70 0.3416-0.4020 mean=0.3654 n=5`, `VAL70 k100 mean=0.7961 T mean=0.7344` |
 | hipBLASLt: wrong results under concurrency, 8%-87% in the single-card minimal reproducer; +0.3% GPU time for isolating it | minimal reproducer and its report to hipBLASLt (not in this repository); the isolation and its self-check are `runtime/slot_vjp.py` and `selfcheck/` | — |
 | periodic spot checks passed once on each of two nodes | spot-check replay of a recorded input (not committed) | — |
 | 33.6 GiB a card | as in section 3 | needs a new run; `train.log` not committed |
