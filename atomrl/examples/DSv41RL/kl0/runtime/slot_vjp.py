@@ -138,7 +138,7 @@ V4._issue_c = _issue_hook
 
 
 def flush():
-    """Resolve the pending CUDA timing events (called by the evidence hook after the optimizer step)."""
+    """Resolve the pending CUDA timing events (the trainer calls this once a step after the optimizer step)."""
     while _TEV:
         a, b = _TEV.pop(0)
         b.synchronize()

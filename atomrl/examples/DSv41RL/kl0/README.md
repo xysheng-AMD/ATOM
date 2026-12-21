@@ -11,9 +11,9 @@ attention, shared expert, routed experts) on one node of 8 MI355X with the image
 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b`; full-parameter training is not covered.
 
 The measured runs loaded this code as layered overlays on the tree; here the overlays are folded into direct edits of
-the repository files and compared with the run's files by AST (the intended differences are listed in
-[`REPRODUCE.md`](REPRODUCE.md)). This committed form has not yet been run end to end on GPUs: run the 4-step
-check and `repro/parity/audit.sh` below before relying on it.
+the repository files and compared with the run's files by AST (the intended differences are listed under
+[Differences from the measured runs' files](#differences-from-the-measured-runs-files)). This committed form has not
+yet been run end to end on GPUs: run the 4-step check and `repro/parity/audit.sh` below before relying on it.
 
 ## Running
 
@@ -81,6 +81,26 @@ Section 3 (performance rounds; every round re-validated bitwise on 4 steps):
 | 2 | same-order batched expert backward; expert exchange of BF16 bits as integers (`intwire.py`, `slot_wire3.py`); pinned host gathers (`host_gather.py`); short-row projection kernels (`decode_map.py`); EP reply / direct send (`slot_return.py`, `direct_send.py`); 320-row decode graph; fused expert activation backward (`activation15.py`) |
 | 3 | CSA slot-list prefetch in the decode graphs; byte-equal faster mHC kernel (`KL_CSA_PF`, `KL_MHC_K12`) |
 | 4 | expert backward on 8 side streams from C++ threads; training-kernel forward on a side stream during recompute; duplicate work removed (`KL_C1*`, `KL_C36`, `KL_SLOT34*`); the hipBLASLt solution isolated, with the startup self-check |
+
+## Differences from the measured runs' files
+
+Compared by AST with the files the validated runs loaded (docstrings ignored); everything else is identical.
+
+- Default paths are relative to `runtime/` (`slot_vjp.py`, `slot34c_v4.py` and `k12.py` find their companion
+  files and built libraries beside them); the runs used absolute paths.
+- The CSA prefetch hook (`runtime/pf29hook.py`) writes its log only when `KL_CSA_PF_LOG` is set; the runs always logged.
+- The run's import hooks are direct code here: the CSA prefetch hook is installed from the end of
+  `atom/model_ops/v4_kernels/paged_2src.py`, and the `KL_C1_DEFER=1` wrapper of `route8` is at the end of
+  `runtime/ep_packed.py`.
+- `slot_vjp.flush()` (resolves the expert backward's timing events) is called once a step from
+  `megatron_native_engine.py`; in the runs the evidence hook (`repro/evid`) called it.
+- `KL_EXACT=1` gating added where the run's tree changed the default path unconditionally: the fused `wo_a`
+  quantization in `atom/models/deepseek_v41/attention.py`, the constant-M projection branch in
+  `atom/model_ops/blockscale.py` and the host Engram gather in `atomrl/atomrl/models/deepseek_v41/engram.py`. The
+  runs set `KL_EXACT=1` everywhere, so their path is unchanged; without it the standard configuration runs as before.
+- Two error messages no longer name internal labels.
+- SPDX headers on every file, and the runtime's Python files are formatted with black; comments and docstrings
+  describe the code instead of the development history.
 
 ## Layout
 

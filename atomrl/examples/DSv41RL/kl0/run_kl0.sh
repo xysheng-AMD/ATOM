@@ -19,8 +19,10 @@
 #   STANDARD     1 = the standard configuration on the same code, for the comparisons: the original config
 #                (../configs/dapo_dsv41_flash_lora_routed_1node.yaml), none of the KL=0 switches, no native build or
 #                self-check; the trace is still written so repro/ can measure the mismatch [0]
-#   KL_TRACE     per-rank log-prob trace for the parity check [$RUN_DIR/trace]. Always on: every validated run had it,
-#                and the trainer releases the per-step cache of frozen experts at the trace's step end
+#   KL_TRACE     per-rank log-prob trace for the parity check [$RUN_DIR/trace]. Always on for KL=0: every validated run
+#                had it, and the trainer releases the per-step cache of frozen experts at the trace's step end
+#   NO_TRACE     1 = no trace; only with STANDARD=1, for the collapse-study arms whose PPO ratio is pinned to 1
+#                (algorithm.old_log_prob_from_update / force_on_policy_ratio), which the trace refuses [0]
 #   EVID         1 = also load repro/evid (module / parameter-checksum records the 25- and 100-step judges read) [0]
 # Writes $RUN_DIR/train.log, trace/, selfcheck/, evid/ (EVID=1) and exit (`exit=<rc>`); repro/ audits that directory.
 set -euo pipefail
@@ -56,8 +58,13 @@ else
   export KL_C1=1 KL_C1_PRIO=0 KL_C1_DEFER=1 KL_C36=c3,c4,c5
   export KL_SLOT34_STREAMS=8 KL_SLOT34C_WARM=1 KL_SLOT34C_SERIAL=0 KL_SLOT34C_HOSTSERIAL=0
 fi
-export KL_TRACE="${KL_TRACE:-$RUN_DIR/trace}"
-mkdir -p "$KL_TRACE"
+if [ "${NO_TRACE:-0}" = 1 ]; then
+  [ "${STANDARD:-0}" = 1 ] || { echo "NO_TRACE=1 needs STANDARD=1" >&2; exit 2; }
+  unset KL_TRACE
+else
+  export KL_TRACE="${KL_TRACE:-$RUN_DIR/trace}"
+  mkdir -p "$KL_TRACE"
+fi
 export PYTHONPATH="$RT${PYTHONPATH:+:$PYTHONPATH}"
 if [ "${EVID:-0}" = 1 ] && [ "${STANDARD:-0}" != 1 ]; then
   export KL_C37_EVID="$RUN_DIR/evid" KL_C37_LOG="$RUN_DIR/evid"
@@ -78,5 +85,4 @@ export EXTRA_OVERRIDE="$over${EXTRA_OVERRIDE:+ $EXTRA_OVERRIDE}"
 rc=0
 bash "$EX/run_dsv41.sh" || rc=$?
 echo "exit=$rc" > "$RUN_DIR/exit"
-exit "$rc"
 exit "$rc"
