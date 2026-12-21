@@ -269,6 +269,18 @@ def _head_weight(weight: torch.Tensor, bf16: bool) -> torch.Tensor:
 def _head_logits(hidden: torch.Tensor, w: torch.Tensor, bf16: bool) -> torch.Tensor:
     """``hidden @ w.T`` in fp32 for ``w`` from ``_head_weight``."""
     if bf16:
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from kl_fixed_bf import fixed
+
+            return torch.cat(
+                [
+                    fixed(hidden.bfloat16().contiguous(), part, torch.bfloat16)
+                    for part in w.chunk(4)
+                ],
+                1,
+            ).float()
         return mm_bf16_f32(hidden.to(torch.bfloat16), w.t())
     return hidden.float() @ w.t()
 
@@ -287,7 +299,14 @@ class _HeadTokenLogProb(torch.autograd.Function):
         for s in range(0, hidden.shape[0], chunk):
             logits = _head_logits(hidden[s : s + chunk], w, bf16) / temperature
             tgt = logits.gather(-1, target[s : s + chunk].unsqueeze(-1)).squeeze(-1)
-            out[s : s + chunk] = tgt - torch.logsumexp(logits, dim=-1)
+            import os
+
+            if os.environ.get("KL_EXACT") == "1":
+                from kl_normalizer import normalizer
+
+                out[s : s + chunk] = tgt - normalizer(logits)
+            else:
+                out[s : s + chunk] = tgt - torch.logsumexp(logits, dim=-1)
         ctx.save_for_backward(hidden, weight, target)
         ctx.temperature, ctx.chunk, ctx.bf16 = temperature, chunk, bf16
         return out
@@ -378,11 +397,18 @@ class HeadLogits:
         w = _head_weight(self.weight, self.bf16)
         lps, ents = [], []
         for s in range(0, self.hidden.shape[0], chunk):
-            lsm = torch.log_softmax(
+            import os
+
+            scaled = (
                 _head_logits(self.hidden[s : s + chunk], w, self.bf16)
-                / self.temperature,
-                dim=-1,
+                / self.temperature
             )
+            if os.environ.get("KL_EXACT") == "1":
+                from kl_normalizer import normalizer
+
+                lsm = scaled - normalizer(scaled)[:, None]
+            else:
+                lsm = torch.log_softmax(scaled, dim=-1)
             lps.append(lsm.gather(-1, targets[s : s + chunk].view(-1, 1)).squeeze(-1))
             if want_entropy:
                 ents.append(-(lsm.exp() * lsm).sum(-1))
@@ -972,6 +998,8 @@ class MegatronBaseEngine(BaseEngine):
         ris = ris[..., :Le] if ris is not None else None
         ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
         rlp = rlp0[..., :Le] if rlp0 is not None else None
+        if getattr(self, "_kl_trace", None) is not None:
+            self._kl_trace.add(r, start, token_lp, old_lp, rlp, mask)
         rlp_reported = rlp
         unreported = None
         if force_on_policy and in_loss_is and rlp is not None and q_head0 is None:

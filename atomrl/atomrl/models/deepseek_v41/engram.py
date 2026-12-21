@@ -213,10 +213,15 @@ class EngramTable(nn.Module):
         if self.on_host:
             if self.weight is None:
                 raise RuntimeError("the host engram table was never attached")
-            rows = indices.cpu()
-            values, scales = self.weight[rows].to(indices.device), self.scale[rows].to(
-                indices.device
-            )
+            if __import__("os").environ.get("KL_EXACT") == "1":
+                from host_gather import gather
+
+                values, scales = gather(self.weight, self.scale, indices)
+            else:
+                rows = indices.cpu()
+                values, scales = self.weight[rows].to(indices.device), self.scale[
+                    rows
+                ].to(indices.device)
         else:
             values, scales = self.weight[indices], self.scale[indices]
         values = values.float().unflatten(-1, (-1, self.block_size))
@@ -252,6 +257,12 @@ class Engram(nn.Module):
     def forward(
         self, x: Tensor, hash_ids: Tensor, token_mask: Tensor | None = None
     ) -> Tensor:
+        import os
+
+        if self.hash_index == 0 and os.getenv("KL_PREFIX2") == "1":
+            from atomrl.kl_engram import forward
+
+            return forward(self, x, hash_ids, os.environ["KL_L0_MODEL"], 1, token_mask)
         kv = self.wkv(self.embed(hash_ids).flatten(-2))
         key, value = kv.split([self.hc_mult * self.dim, self.dim], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.dim))

@@ -363,26 +363,59 @@ class Attention(nn.Module):
     def forward(self, x: Tensor, shared: SharedAttention) -> Tensor:
         bsz, seqlen, _ = x.size()
         rd, freqs = self.rope_dim, self.freqs(seqlen, x.device)
-        qr = self.q_norm(self.wq_a(x))
-        q = rotate(
-            self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim)), freqs, rd
-        )
+        import os
 
-        kv = rotate(self.kv_norm(self.wkv(x)), freqs, rd)
-        kv = _fake(
-            self.quant.window_kv_fp8,
-            kv,
-            lambda t: ops.fp8_fake_quant(t, FP8_BLOCK, pow2_scale=True),
-        )
-        topk_idxs = window_topk_idxs(self.window, bsz, seqlen, x.device)
-        if self.ratio:
-            compress_kv, compress_idxs = self._compress(
-                x, qr, freqs, kv.size(1), shared
+        if (
+            self.spec.original_layer == 0
+            or (self.spec.original_layer == 1 and os.getenv("KL_PREFIX2") == "1")
+        ) and os.getenv("KL_L0_WINDOW") == "1":
+            from atomrl.kl_projection import project
+            from atomrl.kl_window import window_attention
+
+            q0, k0 = project(self, x, os.environ["KL_L0_MODEL"])
+            q0 = q0.unflatten(-1, (self.n_heads, self.head_dim))
+            idx = window_topk_idxs(self.window, bsz, seqlen, x.device)
+            o = window_attention(self, q0, k0, idx)
+            if os.environ.get("KL_L0_OUTPUT") == "1":
+                from atomrl.kl_output import project_out
+
+                return project_out(self, o, os.environ["KL_L0_MODEL"], "fp32")
+        else:
+            if (
+                self.spec.original_layer == 0
+                or (self.spec.original_layer == 1 and os.getenv("KL_PREFIX2") == "1")
+            ) and os.getenv("KL_L0_MODEL"):
+                from atomrl.kl_projection import project
+
+                q_raw, kn = project(self, x, os.environ["KL_L0_MODEL"])
+                q = rotate(
+                    q_raw.unflatten(-1, (self.n_heads, self.head_dim)), freqs, rd
+                )
+                kv = rotate(kn, freqs, rd)
+            else:
+                qr = self.q_norm(self.wq_a(x))
+                q = rotate(
+                    self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim)),
+                    freqs,
+                    rd,
+                )
+                kv = rotate(self.kv_norm(self.wkv(x)), freqs, rd)
+            kv = _fake(
+                self.quant.window_kv_fp8,
+                kv,
+                lambda t: ops.fp8_fake_quant(t, FP8_BLOCK, pow2_scale=True),
             )
-            kv = torch.cat([kv, compress_kv], dim=1)
-            topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
+            topk_idxs = window_topk_idxs(self.window, bsz, seqlen, x.device)
+            if self.ratio:
+                compress_kv, compress_idxs = self._compress(
+                    x, qr, freqs, kv.size(1), shared
+                )
+                kv = torch.cat([kv, compress_kv], dim=1)
+                topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
 
-        o = ops.sparse_attention(q, kv, self.attn_sink, topk_idxs, self.softmax_scale)
+            o = ops.sparse_attention(
+                q, kv, self.attn_sink, topk_idxs, self.softmax_scale
+            )
         o = rotate(o, freqs, rd, inverse=True)
         o = o.view(bsz, seqlen, self.n_groups, -1)
         o = _fake(
@@ -627,6 +660,15 @@ class Block(nn.Module):
         shared: SharedAttention,
         routes: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
+        import os
+
+        if (
+            self.attn.spec.original_layer == 0
+            or (self.attn.spec.original_layer == 1 and os.getenv("KL_PREFIX2") == "1")
+        ) and os.getenv("KL_L0_SEAM") == "1":
+            from atomrl.kl_mhc import forward
+
+            return forward(self, x, pre_mix, shared, routes)
         if ops.fused_mhc_active():
             return self._forward_seams(x, pre_mix, shared, routes)
         x, attn_pre = self.attn_part(x, pre_mix, shared)
@@ -893,6 +935,12 @@ class DSV41Stage(nn.Module):
         the fp32 hidden states [b, s, dim] the head projects, for a caller that applies
         `head.weight` itself a chunk of positions at a time. `routes` [b, s, this stage's layers,
         top_k] are the experts each of its layers replays (R3), in layer order."""
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from stage_packed import forward
+
+            return forward(self, input_ids, stream, return_hidden, routes)
         if routes is not None and routes.shape[2] != len(self.layers):
             raise ValueError(
                 f"routes for {routes.shape[2]} layers given to a stage of {len(self.layers)}"

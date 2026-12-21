@@ -1863,6 +1863,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         ids_list = mb["ids_list"]
         rows = mb.get("rows") or []
+        if __import__("os").getenv("KL_TRACE"):
+            from atomrl.kl_trace import observe_pack
+
+            observe_pack(self, rows, ids_list)
         cp_rank = mpu.get_context_parallel_rank()
 
         # Computed BEFORE the CP split: under the contiguous layout the per-rank
@@ -2489,6 +2493,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return {"loss": 0.0, "lr": self._cur_lr(), "grad_norm": 0.0}
         self._pp_setup_config()
         plan = self._update_plan(batch)
+        if __import__("os").getenv("KL_TRACE"):
+            from atomrl.kl_trace import Observer
+
+            self._kl_step = getattr(self, "_kl_step", 0) + 1
+            self._kl_trace = Observer(self, plan, self._kl_step)
         t, seqs, rows, skipped, _cfg = (
             plan.t,
             plan.seqs,
@@ -2645,6 +2654,18 @@ class MegatronNativeEngine(MegatronBaseEngine):
             torch.cuda.empty_cache()
         update_successful, grad_norm, _ = self.optimizer.step()
         _mem_diag_end("update+optstep")
+        if getattr(self, "_kl_trace", None) is not None:
+            self._kl_trace.finish(update_successful, grad_norm)
+            if __import__("os").environ.get("KL_EXACT") == "1":
+                from expert_cache import release_frozen
+
+                release_frozen(self._kl_step)
+            self._kl_trace = None
+        # KL=0 runtime: the expert backward (kl0/runtime/slot_vjp.py) queues a pair of timing
+        # events per call; resolve them once a step so they do not pile up over a long run.
+        _slot = __import__("sys").modules.get("slot_vjp")
+        if callable(getattr(_slot, "flush", None)):
+            _slot.flush()
         if not update_successful:
             logger.warning("PP optimizer.step reported update_successful=False")
         lr = self._sched_step()
