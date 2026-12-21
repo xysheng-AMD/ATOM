@@ -124,11 +124,15 @@ RL 里，推理引擎生成回复并给出每个 token 的概率，训练框架�
   - 长跑中的逐字节稳定性只靠定期抽查（两台机器各一次通过）。抽查用一份固定的记录输入，只能发现系统性漂移；正式运行真实输入上并发反向偶发算错既查不到，也给不出上界（每步训推 KL=0 只比较前向，抓不到反向的字节错误）。换库或换节点要重新自检。
 - **代价**：冻结专家缓存每卡占约 33.6 GiB 显存。
 
-## 附：出处（内部工作记录，不在本仓库）
+## 附：出处（都在本分支）
 
-- 差异定位与修法：`dsv41_lora_rl/determinism/kl_zero/README.md`；跨卡规约和提示拆批见 `kl_zero/pack1024/README.md`
-- 性能各轮：`kl_zero/pack1024/README.md`（首版）、`pack1024/perf1215/README.md`（第一轮）、`pack1024/parity1215/README.md`（第二、三轮）、`parity1215/pz77/README.md`（第四轮）；调优台账 `parity1215/LEDGER.md`
-- 对 verl：工作量对照 `kl_zero/verl-cmp-1218/WORKLOAD.md`；25 步复测 `parity1215/run25/review/REVIEW-cmp25.md`
-- 正确性：`parity1215/run25/review/REVIEW-e1e2.md`、`parity1215/run100/review/REVIEW-cmp100.md`、`run100/result/cmp100-n2-1219.out`
-- 退化判别：`parity1215/collapse1219/result/RESULT-final-1220.md`（含续跑限定）
-- hipBLASLt：`agent/lumen-rl/hipblaslt-438570-report.md`
+报告里每个数对应的脚本、输入和期望值见 [`../kl0/REPRODUCE.md`](../kl0/REPRODUCE.md)「Report number -> source」；复现脚本在 [`../kl0/repro/`](../kl0/repro/)，所用逐步汇总数据在 `../kl0/repro/data/`（完整训练日志不入库，只放复现所需的逐步指标和从日志里摘出的回调、评测行）。
+
+- 实现与各项差异的修法：[`../kl0/README.md`](../kl0/README.md)；代码在 `../kl0/runtime/`、`../kl0/selfcheck/` 和本分支对 `atom/`、`atomrl/atomrl/` 的改动；启动方式 `../kl0/run_kl0.sh`，配置 `../kl0/configs/`
+- 第一节配置：`../kl0/configs/dapo_dsv41_flash_lora_routed_1node_kl0.yaml`（标准配置 `../configs/dapo_dsv41_flash_lora_routed_1node.yaml`）
+- 第二节逐位一致：`../kl0/repro/parity/`（`audit.sh`、`tally.py`、`split_check.py`）；14% 来自 `../kl0/repro/long/run100_table.py`
+- 第三节性能各轮：`../kl0/repro/perf/perf_rounds.py`（数据 `repro/data/perf/`）
+- 第四节对 verl：`../kl0/repro/long/verl_compare.py`、`cmp25.py`；verl 的数取自公开的 [verl#8403](https://github.com/verl-project/verl/pull/8403)
+- 第五节正确性：`../kl0/repro/long/run25_groups.py`、`run100_table.py`、`cmp100.py`、`cmp25.py`
+- 第六节退化判别：`../kl0/repro/collapse/summn2.py`、`cmpc.py`（数据 `repro/data/collapse/`）
+- 不能用本分支脚本复算的（诊断中的张量比对、profiler 与微基准数字、hipBLASLt 单卡最小复现的出错率、定期抽查、18 万条回复重评分）在 `REPRODUCE.md` 中逐项注明；hipBLASLt 规避与启动自检的实现在 `../kl0/runtime/slot_vjp.py` 和 `../kl0/selfcheck/`

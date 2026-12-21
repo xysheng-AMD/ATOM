@@ -2,8 +2,9 @@
 
 Every number in [`../report/lora-kl0.zh.md`](../report/lora-kl0.zh.md) comes from runs of `run_kl0.sh` (KL=0) or
 `run_kl0.sh` with `STANDARD=1` (the standard configuration on the same code), audited by the scripts in `repro/`
-below. The training logs and traces are large and stay out of the repository; `repro/data/` holds the small summary
-records those scripts wrote for the reported runs (run names anonymized), so every table can be recomputed without a
+below. The full training logs and traces are large and stay out of the repository; `repro/data/` holds the small summary
+records those scripts wrote for the reported runs (run names anonymized) and, under `data/collapse/`, the callback and
+eval lines extracted from the collapse-study logs, so every table can be recomputed without a
 GPU:
 
 ```bash
