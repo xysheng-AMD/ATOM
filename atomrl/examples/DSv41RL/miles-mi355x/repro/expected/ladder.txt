@@ -39,15 +39,15 @@ l4wb4a: 25 syncs, [16] ranks each, [17.661] TB logical bytes per sync, [258] buc
 l4wb4b: 25 syncs, [16] ranks each, [17.661] TB logical bytes per sync, [258] buckets per rank
 
 ## Weight sync volume per level (receipts of every cited run)
-first port run: 1 runs, 4 syncs, [17.661] TB per sync, [1056] buckets per rank
-HWQ fix: 11 runs, 43 syncs, [17.661] TB per sync, [1056] buckets per rank
-level-1 base (dprime1-4): 4 runs, 16 syncs, [17.661] TB per sync, [1056] buckets per rank
-L1: 2 runs, 8 syncs, [17.661] TB per sync, [1056] buckets per rank
-L2: 2 runs, 8 syncs, [17.661] TB per sync, [1056] buckets per rank
-L3 control (1 GiB): 2 runs, 8 syncs, [17.661] TB per sync, [1056] buckets per rank
-L3: 2 runs, 8 syncs, [17.661] TB per sync, [258] buckets per rank
-L4: 2 runs, 8 syncs, [17.661] TB per sync, [258] buckets per rank
-D22 Miles run: 1 runs, 4 syncs, [17.661] TB per sync, [258] buckets per rank
+first port run: 1 runs, 4 syncs (at most the first 4 a run), [17.661] TB per sync, [1056] buckets per rank
+HWQ fix: 11 runs, 43 syncs (at most the first 4 a run), [17.661] TB per sync, [1056] buckets per rank
+level-1 base (dprime1-4): 4 runs, 16 syncs (at most the first 4 a run), [17.661] TB per sync, [1056] buckets per rank
+L1: 2 runs, 8 syncs (at most the first 4 a run), [17.661] TB per sync, [1056] buckets per rank
+L2: 2 runs, 8 syncs (at most the first 4 a run), [17.661] TB per sync, [1056] buckets per rank
+L3 control (1 GiB): 2 runs, 8 syncs (at most the first 4 a run), [17.661] TB per sync, [1056] buckets per rank
+L3: 2 runs, 8 syncs (at most the first 4 a run), [17.661] TB per sync, [258] buckets per rank
+L4: 2 runs, 8 syncs (at most the first 4 a run), [17.661] TB per sync, [258] buckets per rank
+D22 Miles run: 1 runs, 4 syncs (at most the first 4 a run), [17.661] TB per sync, [258] buckets per rank
 
 ## Overall
 first port run / level 3: 5.05x

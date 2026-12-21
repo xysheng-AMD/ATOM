@@ -246,7 +246,7 @@ for name, arms in GROUPS:
     tb = sorted({round(p["logical_bytes"] / 1e12, 3) for p in pubs})
     bk = sorted({p["buckets_per_rank"] for p in pubs})
     print(
-        f"{name}: {runs} runs, {len(pubs)} syncs, {tb} TB per sync, {bk} buckets per rank"
+        f"{name}: {runs} runs, {len(pubs)} syncs (at most the first 4 a run), {tb} TB per sync, {bk} buckets per rank"
     )
 
 print("\n## Overall")

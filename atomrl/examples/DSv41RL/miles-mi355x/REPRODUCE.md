@@ -48,6 +48,10 @@ included either.
 
 ## Report number -> source
 
+Run names: `prefix` is the first port run (1485 s), recorded under `pair/` in the original run records; it is not
+the separate `prefix` diagnostic run, which used per-GPU local expert transfer. `sync_volume.json` keeps the first
+4 publications of each run.
+
 Expected outputs are in `repro/expected/`; "F1" is AtomRL's 80-step `dsv41-flash-fullparam-2node` run.
 Values the report rounds are shown with the script's precision.
 
@@ -125,9 +129,10 @@ Values the report rounds are shown with the script's precision.
 
 ## Not reproduced by this kit
 
-- Section 一: "GB300 about 1.2x faster in public hardware benchmarks" (outside the measured runs); the 1103-1359 s
-  GB300 measurements attributed to the Miles authors (no public source in the kit); "three independent
-  recomputations" (two are in the audit outputs; the third has no script).
+- Section 一: "GB300 about 1.2x faster in public hardware benchmarks" (public InferenceX and MLPerf Training v6.1
+  results, outside the measured runs); the 1103-1359 s GB300 measurements by the Miles authors (public, in the
+  discussions of radixark/miles #3599, #4026 and #4146; not recomputed here); "three independent recomputations"
+  (two are in the audit outputs; the third has no script).
 - Section 二: 288 GB per GPU (product specification) and ~2.7 TiB host memory per node (node configuration); the
   memory budget of level 2 (1029 / 1028 / 2057 GiB, 1422-1432 GiB available, 625-635 GiB short, 615 GB parked
   weights, "under 2 s") is arithmetic from logs that are not in the kit; "more than 24 queues" and the four
