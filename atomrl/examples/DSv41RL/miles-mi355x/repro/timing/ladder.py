@@ -29,9 +29,8 @@ LEVELS = {  # level -> arms (two runs each)
     "L3": ["tunewb4a", "tunewb4b"],
     "L3 control (1 GiB buckets)": ["tunebase1", "tunebase2"],
 }
-D_RUNS = ["pairdev"] + [
-    f"pairdevr{i}" for i in range(1, 9)
-]  # HWQ fix configuration, in run order
+# HWQ-fix configuration, in run order; gend1 is a plain repeat of it (same overlay as pairdev)
+D_RUNS = ["pairdev"] + [f"pairdevr{i}" for i in range(1, 9)] + ["gend1"]
 
 
 def steps_json(arm):
@@ -129,25 +128,28 @@ for a in D_RUNS:
 for n, v in dv:
     print(f"  {n} {v:.1f}")
 first5 = [v for _, v in dv[:5]]
+alld = [v for _, v in dv]
 print(
-    f"first five runs: mean {st.mean(first5):.1f} s, range {min(first5):.1f}-{max(first5):.1f} (report: ~396, 376-412)"
+    f"first five runs: mean {st.mean(first5):.1f} s, range {min(first5):.1f}-{max(first5):.1f}"
 )
 print(
-    f"all {len(dv)} runs: mean {st.mean(v for _, v in dv):.1f} s, range {min(v for _, v in dv):.1f}-{max(v for _, v in dv):.1f}"
+    f"all runs with steps 2-3 closed (n={len(alld)}): mean {st.mean(alld):.1f} s, "
+    f"range {min(alld):.1f}-{max(alld):.1f}"
 )
 kfd = json.loads((D / "kfd" / "kfd_max_compute_queues.json").read_text())["runs"]
-for cfg, pre in (
-    ("H (training HWQ=2 only)", "pairhwq"),
-    ("D (HWQ=2 + own-device weights)", "pairdev"),
+for cfg, arms in (
+    ("H (training HWQ=2 only, weights through GPU 0)", ("pairhwq",)),
+    ("D (HWQ=2 + own-device weights)", ("pairdev", "gend1")),
 ):
-    vals = {
-        q
+    sel = [
+        e
         for r, e in kfd.items()
-        if r.split("/")[0].rstrip("0123456789").rstrip("r") == pre
-        for v in e.values()
-        for q in v
-    }
-    print(f"max compute queues per GPU, {cfg}: {sorted(vals)}")
+        if r.split("/")[0].rstrip("0123456789").rstrip("r") in arms
+    ]
+    g0 = sorted({v["gpu0"] for e in sel for v in e.values()})
+    other = sorted({q for e in sel for v in e.values() for q in v["other_gpus"]})
+    print(f"max compute queues, {cfg}, {len(sel)} runs: GPU0 {g0}, other GPUs {other}")
+print("the first port run (1485 s) has no queue samples")
 
 print(f"\n## Levels 1-3 (mean of steps 2-3) against AtomRL steps 2-3 = {F1_23:.1f} s")
 lv = {}
@@ -162,8 +164,14 @@ for lvl, arms in LEVELS.items():
 print(
     f"level 1 gaps: optimizer +{lv['L1']['adam_median'] - F1_SEG['adam_median']:.1f} s, generation +{lv['L1']['generation'] - F1_SEG['generation']:.1f} s"
 )
+sync_l3 = [r[1]["weight_sync"] for a in LEVELS["L3"] for r in metric(a)]
+sync_c = [
+    r[1]["weight_sync"] for a in LEVELS["L3 control (1 GiB buckets)"] for r in metric(a)
+]
+cross = [a - b for a in sync_l3 for b in sync_c]
 print(
-    f"level 3 bucket change, sync: {lv['L3']['weight_sync'] - lv['L3 control (1 GiB buckets)']['weight_sync']:+.2f} s"
+    f"level 3 bucket change 1 -> 4 GiB, sync: {st.mean(sync_l3) - st.mean(sync_c):+.2f} s "
+    f"(run-by-run differences {max(cross):+.2f} to {min(cross):+.2f} s)"
 )
 old2 = {
     a: [d for _, d in steps_json(a)]
@@ -217,6 +225,28 @@ for a in ("l4wb4a", "l4wb4b"):
     print(
         f"{a}: {len(vol)} syncs, {sorted(ranks)} ranks each, {sorted(round(x, 3) for x in tb)} TB logical bytes per sync, "
         f"{sorted(per_rank)} buckets per rank"
+    )
+
+print("\n## Weight sync volume per level (receipts of every cited run)")
+sv = json.loads((D / "sync" / "sync_volume.json").read_text())["runs"]
+GROUPS = [
+    ("first port run", ("prefix",)),
+    ("HWQ fix", tuple(D_RUNS)),
+    ("level-1 base (dprime1-4)", ("dprime1", "dprime2", "dprime3", "dprime4")),
+    ("L1", tuple(LEVELS["L1"])),
+    ("L2", tuple(LEVELS["L2"])),
+    ("L3 control (1 GiB)", tuple(LEVELS["L3 control (1 GiB buckets)"])),
+    ("L3", tuple(LEVELS["L3"])),
+    ("L4", ("l4wb4a", "l4wb4b")),
+    ("D22 Miles run", ("d22_r3",)),
+]
+for name, arms in GROUPS:
+    pubs = [p for r, v in sv.items() if r.split("/")[0] in arms for p in v]
+    runs = sum(1 for r in sv if r.split("/")[0] in arms)
+    tb = sorted({round(p["logical_bytes"] / 1e12, 3) for p in pubs})
+    bk = sorted({p["buckets_per_rank"] for p in pubs})
+    print(
+        f"{name}: {runs} runs, {len(pubs)} syncs, {tb} TB per sync, {bk} buckets per rank"
     )
 
 print("\n## Overall")

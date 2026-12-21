@@ -58,7 +58,7 @@ only its changes to the base plan, and they match).
 | Level | Configuration | Measured runs | Report |
 |---|---|---|---|
 | `prefix` | first port: `GPU_MAX_HW_QUEUES=4` everywhere, weights staged through GPU 0 | 1 run, 3 steps | 1485 s |
-| `hwqfix` | `prefix` + training actors `GPU_MAX_HW_QUEUES=2` + mbridge patch | 9 runs, 3 steps | ~396 s |
+| `hwqfix` | `prefix` + training actors `GPU_MAX_HW_QUEUES=2` + mbridge patch | 10 runs, 3 steps | ~399 s |
 | `L1` | `hwqfix` with Miles' engine concurrency (128), radix cache on, stock NVMe optimizer (no `0002`) | 2 runs, 3 steps | 370.1 s |
 | `L2` | `L1` + `0002` (FP32 master weights in host memory) | 2 runs, 3 steps | ~353 s |
 | `L3` | `L2` + round-robin routing, 64 running requests, 4 GiB weight-sync buckets, `engram_lock.py` | 2 runs, 3 steps | 294.1 s |
@@ -68,7 +68,7 @@ only its changes to the base plan, and they match).
 All levels use TP1 / PP2 / EP8, 3072-token packing, memory fraction 0.556, 16 prompts x 8 samples, 2048-token
 replies, temperature 0.8, AtomRL's prompts in AtomRL's order (`L1`-`L4`) and AtomRL's DAPO scorer
 (`driver/reward_f1.py`). Weight sync uses Miles' default weight iterator (EP gather, then broadcast) at every
-level: 17.66 TB of logical bytes per sync at `L4` (`repro/timing/ladder.py`).
+level, from the first port run to `D22`: 17.66 TB of logical bytes per sync (`repro/timing/ladder.py`).
 
 ## Environment
 

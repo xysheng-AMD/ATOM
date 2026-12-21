@@ -20,7 +20,7 @@ regenerated chart is byte-identical to `report/charts/miles-convergence.svg`. Th
 |---|---|---|
 | `repro/timing/compare.py` | levels 1-3: mean of steps 2-3 per run and per level, by phase | the pinned ladder comparison script (SHA-256 `bc71e2cd...`), runs root as an argument, black-formatted |
 | `repro/timing/l4_steady.py` | level 4: per-step walls from the `ready` events, median of steps 4-24, AtomRL on the same steps | the pinned L4 script (`93178ba8...`), AtomRL table path as an argument, black-formatted, one comment corrected |
-| `repro/timing/ladder.py` | the first port run, the hardware-queue fix, queue counts, level ratios, the phase table, weight-sync volume | new, same definitions as the two above |
+| `repro/timing/ladder.py` | the first port run, the hardware-queue fix, queue counts, level ratios, the phase table, weight-sync volume per level | new, same definitions as the two above |
 | `repro/timing/f1_numbers.py` | AtomRL's numbers (F1, the 80-step reference run): steps 2-3, steady median, workload, window sensitivity, output-rate bound, validation | new |
 | `repro/d22/extract_r3.py` | Miles D22 per-step accuracy / truncation from the rows events, plus two adapter files | the pinned read-out (`d5c01c18...`), metadata records file names instead of paths |
 | `repro/d22/compare.py` | pre-registered pairing tests G0-G3 | the pinned comparison (`6c0f767b...`), conclusion strings in English |
@@ -35,7 +35,8 @@ regenerated chart is byte-identical to `report/charts/miles-convergence.svg`. Th
 | File | What it is | Reduced how |
 |---|---|---|
 | `data/runs/<arm>/<run>/steps.json`, `closed` | per-step phase record of each Miles run, written on the node from the run's step events (the `pair` block in each is the first port run's record) | unchanged; run directory names without the process-id suffix |
-| `data/kfd/kfd_max_compute_queues.json` | maximum compute queues per GPU over each run (1 s KFD sampling) | maxima only, node names replaced by `node0` / `node1`, GPU ids dropped |
+| `data/kfd/kfd_max_compute_queues.json` | maximum compute queues per GPU over each run (1 s KFD sampling) | maxima only: GPU0 and the other GPUs per node, node names replaced by `node0` / `node1` |
+| `data/sync/sync_volume.json` | weight-sync publications of every cited run (from each run's sync receipt) | totals per publication only: logical bytes, buckets per rank, rank count |
 | `data/l4/<arm>/<run>/receipts/node{0,1}/events-slim.jsonl` | the two level-4 runs' step events | `ready`, `rows` (prompt / response tokens per sample) and `buckets` events only |
 | `data/d22/r3_miles/<run>/receipts/node0/events-slim.jsonl` | the Miles D22 run's step events | `ready` and `rows` (prompt / response tokens, reward, removed flag per sample) only |
 | `data/d22/atomrl_r{1,2}_callbacks.txt` | the AtomRL D22 runs' trainer logs | step-callback and `[eval]` lines only |
@@ -85,13 +86,13 @@ Values the report rounds are shown with the script's precision.
 | level 1: 370.1, 2.02x | `L1` (l1r128a / b) vs F1 steps 2-3 | `compare.py` -> `level1.txt`; `ladder.txt` | 370.12; 2.02x |
 | level 2: ~353 (345.0 / 361.0), 1.92x; optimizer 92 / 99 s vs 121 / 127 s | `L2` (dprimemf128a / b); `L1` | `level2.txt`; `ladder.txt` | 352.98; 92.2 / 99.1; 120.8 / 127.2 |
 | level 3: 294.1 (296.4 / 291.8), 1.60x; control without larger buckets 305.1 | `L3` (tunewb4a / b); control (tunebase1 / 2) | `level3.txt`; `ladder.txt` | 294.07; 305.05 |
-| sync ~5-6 s less with 4 GiB buckets | `L3` vs control | `ladder.txt` | -6.35 (this pair of runs) |
+| sync ~6 s less with 4 GiB buckets (run pairs 5.4-7.3 s) | `L3` vs control (1 GiB buckets) | `ladder.txt` | -6.35 (run-by-run -5.36 to -7.34) |
 | level 4: 293.8 / 289.9 (1.3% apart), 291.9; 145.0; 2.0x | `L4`; F1 | `level4a.txt`, `level4b.txt`, `ladder.txt` | 1.3% |
 | F1 step 2 old-policy forward 68.6 s, step 3 8.8 s, steady 5.4 s; steps 214.0 / 153.0, mean 183.5 | F1 | `atomrl_f1.txt` | as quoted |
 | replies in steps 4-24 ~5% fewer than in steps 2-3 on both sides | `L4`; F1 | `ladder.txt` | Miles -5.0% / -5.2%, AtomRL -5.0% |
 | first port run 1485 s (1481-1490) | `prefix` | `ladder.txt` | 1489.6 / 1481.2, mean 1485.4 |
-| compute queues per GPU 26 -> 11 | KFD sampling of `H` (training HWQ=2 only) and `hwqfix` runs | `ladder.txt` | max 26 -> 11 |
-| ~396 s (5 runs, 376-412) | `hwqfix`, first five runs | `ladder.txt` | 396.2; 376.4-411.5 (all nine: 398.2) |
+| compute queues on GPU0 26 -> 11 | KFD sampling of `H` runs (training HWQ=2 only, weights through GPU 0; other GPUs 23) and `hwqfix` runs (all GPUs 11); the 1485 s run was not sampled | `ladder.txt` | GPU0 26 -> 11 |
+| ~399 s (10 runs, 376-427); before the correction commit the report said ~396 s (5 runs, 376-412) | `hwqfix`: every run with steps 2-3 closed (10 of 13 started, gend1 a plain repeat) | `ladder.txt` | 399.4; 376.4-426.8 (first five: 396.2; 376.4-411.5) |
 | 1485 -> 294.1, ~5x; 2.3x of 672 s | as above | `ladder.txt` | 5.05x; 2.29x |
 
 ### 三 (training results)
@@ -119,7 +120,7 @@ Values the report rounds are shown with the script's precision.
 | F1 steady phase medians: generation 32.4, old 5.4, forward-backward 21.9, optimizer 47.2, sync 33.7 | F1 | `atomrl_f1.txt` | as quoted |
 | optimizer gap +76 s at level 1, +49 s at level 3; generation +48 / +36 s | `L1`, `L3`; F1 | `ladder.txt` | +76.5 / +49.3; +48.3 / +36.2 |
 | old-policy forward ~15 s with the Engram lock, 45.8-74.4 s at step 2 without | `L3`; `L1`-type runs without the lock (dprime1-4) | `ladder.txt` | 15.3; 45.8-74.4 |
-| Miles' default weight iterator: 17.66 TB a sync | `L4` | `ladder.txt` | 17.661 TB, 258 buckets per rank |
+| Miles' default weight iterator (EP gather, then broadcast) at every level: 17.66 TB a sync | every cited run: first port run, HWQ fix, `L1`-`L4`, `D22` | `ladder.txt` (weight sync volume per level) | 17.661 TB; 1056 buckets per rank at 1 GiB, 258 at 4 GiB |
 | GB300 container memory ~626 GB | Miles docs line 204 | (public source) | |
 
 ## Not reproduced by this kit
@@ -135,6 +136,5 @@ Values the report rounds are shown with the script's precision.
   sleep and wake times (~20 s, ~5 s), the per-micro-batch GPU time (2.1-2.3 s), the sparse-attention kernel times
   (7.34 vs 2.80 ms) and the 4-8 s estimate, the single-variable optimizer experiments (25-47 s / 25-49 s), 276 GB
   of optimizer state per rank, 1.1 TB of master weights per node, 2.44 TB and 2.46 TB weight-sync volumes.
-- The 26 compute queues of the hardware-queue paragraph were sampled in runs that already had the training actors'
-  `GPU_MAX_HW_QUEUES=2` but still loaded weights through GPU 0 (configuration H); the first port run itself was not
-  sampled.
+- The queue count of the first port run (1485 s): it was not sampled; the 26 is GPU0 in the runs that already had
+  the training actors' `GPU_MAX_HW_QUEUES=2` but still loaded weights through GPU 0 (configuration H).

@@ -11,10 +11,12 @@ steps 2 / 3: 1489.6 / 1481.2 s; mean 1485.4 s
   pairdevr6:m20261216204759 403.3
   pairdevr7:m20261216221318 392.5
   pairdevr8:m20261216233636 426.8
-first five runs: mean 396.2 s, range 376.4-411.5 (report: ~396, 376-412)
-all 9 runs: mean 398.2 s, range 376.4-426.8
-max compute queues per GPU, H (training HWQ=2 only): [23, 26]
-max compute queues per GPU, D (HWQ=2 + own-device weights): [11]
+  gend1:m20261217043357 409.8
+first five runs: mean 396.2 s, range 376.4-411.5
+all runs with steps 2-3 closed (n=10): mean 399.4 s, range 376.4-426.8
+max compute queues, H (training HWQ=2 only, weights through GPU 0), 12 runs: GPU0 [26], other GPUs [23]
+max compute queues, D (HWQ=2 + own-device weights), 11 runs: GPU0 [11], other GPUs [11]
+the first port run (1485 s) has no queue samples
 
 ## Levels 1-3 (mean of steps 2-3) against AtomRL steps 2-3 = 183.5 s
 L1: 370.12 s (runs 373.2 / 367.0; optimizer 127.2 / 120.8); AtomRL ahead 2.02x
@@ -22,7 +24,7 @@ L2: 352.98 s (runs 345.0 / 361.0; optimizer 92.2 / 99.1); AtomRL ahead 1.92x
 L3: 294.07 s (runs 296.4 / 291.8; optimizer 97.4 / 96.1); AtomRL ahead 1.60x
 L3 control (1 GiB buckets): 305.05 s (runs 303.0 / 307.1; optimizer 95.2 / 100.7); AtomRL ahead 1.66x
 level 1 gaps: optimizer +76.5 s, generation +48.3 s
-level 3 bucket change, sync: -6.35 s
+level 3 bucket change 1 -> 4 GiB, sync: -6.35 s (run-by-run differences -5.36 to -7.34 s)
 old-policy forward at step 2 without the Engram lock (dprime1-4): 45.8-74.4 s; level 3: 15.3 s
 
 ## Level 4 (median of steps 4-24) against AtomRL steps 4-24 = 145.00 s
@@ -35,6 +37,17 @@ level 4 step gap: 146.9 s
 ## Weight sync volume at level 4 (Miles' default EP-gather weight iterator)
 l4wb4a: 25 syncs, [16] ranks each, [17.661] TB logical bytes per sync, [258] buckets per rank
 l4wb4b: 25 syncs, [16] ranks each, [17.661] TB logical bytes per sync, [258] buckets per rank
+
+## Weight sync volume per level (receipts of every cited run)
+first port run: 1 runs, 4 syncs, [17.661] TB per sync, [1056] buckets per rank
+HWQ fix: 11 runs, 43 syncs, [17.661] TB per sync, [1056] buckets per rank
+level-1 base (dprime1-4): 4 runs, 16 syncs, [17.661] TB per sync, [1056] buckets per rank
+L1: 2 runs, 8 syncs, [17.661] TB per sync, [1056] buckets per rank
+L2: 2 runs, 8 syncs, [17.661] TB per sync, [1056] buckets per rank
+L3 control (1 GiB): 2 runs, 8 syncs, [17.661] TB per sync, [1056] buckets per rank
+L3: 2 runs, 8 syncs, [17.661] TB per sync, [258] buckets per rank
+L4: 2 runs, 8 syncs, [17.661] TB per sync, [258] buckets per rank
+D22 Miles run: 1 runs, 4 syncs, [17.661] TB per sync, [258] buckets per rank
 
 ## Overall
 first port run / level 3: 5.05x
