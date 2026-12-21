@@ -1,0 +1,25 @@
+inputs: miles=miles_readings.json (png sha256 1bac526e496f..., censored k=[10])
+        R3=r3_as_atomrl.log: 81 step lines (duplicates 0), key reward/accuracy; A_k = step k+1; missing k=[]
+
+G0 pearson(dA,dM)=0.8960 over n=78 differences (dropped 2 touching censored/missing: [10, 11]) -> PASS (>= 0.5)
+   first 10 differences: pearson=0.4755 n=9 (early-stop rule < 0.2)
+G1 mean d=-0.0047 over n=80 paired steps; 90% CI [-0.0117, 0.0041] (seed 20261219, 10000 resamples, block 5, 90% percentile CI) -> PASS (inside +-0.04)
+G2 rise A=0.1078 M=0.1132 (paired k: first 20 of 0..20, last 21 of 60..80); diff=-0.0054 90% CI [-0.0164, 0.0179] (block bootstrap within each window) -> PASS (inside +-0.06)
+G3 sd(d)=0.0457 (n=80); sd(A1-A2) NA (no R2 log) -> NA
+   G3 analytic reference: NA (per-problem p_hat not available from the trainer log; pass --phat)
+
+report-only:
+   pearson(A,M) levels over 80 paired steps = 0.9046; mean|d|=0.0352 max|d|=0.1172 sd(d)=0.0457
+   mean A k=0-4 0.4859, k=76-80 0.7641; Miles text 0.51 -> 0.78
+   R3 rollout_corr/kl              NA
+   R3 mismatch/k3_kl               NA
+   R3 mismatch/abs_diff            NA
+   R3 actor/grad_norm              NA
+   R3 response_length/mean         1162.23438..1868.70312 (median 1502.62500, n=81)
+   R3 response_length/clip_ratio   0.17188..0.76562 (median 0.46094, n=81)
+   R3 prompt_length/mean           136.50000..220.18750 (median 165.37500, n=81)
+   R3 reward/mean                  0.28906..0.85156 (median 0.62500, n=81)
+   R3 actor/grad_norm at step 1 = NA (Miles step 0: 0.13-0.18); Miles KL 0.0012-0.0017, |dlogp| 0.017-0.025
+
+SUMMARY G0=PASS(0.896) G1=PASS[-0.012,0.004] G2=PASS[-0.016,0.018] G3=NA
+CONCLUSION G0 passes: same problems paired, difference -0.005 (90% CI [-0.012, 0.004]); G3 cannot be decided (NA), no within-noise claim
