@@ -136,3 +136,14 @@ Miles 移植到与 AtomRL 相同的两节点 16×MI355X（每卡 288 GB，每节
 | 稀疏注意力 | TileLang 生成的 kernel | 自研 kernel |
 
 Miles 以通用组件（SGLang、Megatron、Transformer Engine）拼接，覆盖多种模型和并行布局，并按小内存节点做了保守的存放选择，其文档写明优化器状态流式落盘是用步时换内存。AtomRL 针对这一模型和 MI355X 节点做了专门设计，充分利用大主机内存。第 2 级让 Miles 也用上主机内存后，差距中的大部分仍在，来自读写实现、解码速度、共卡切换和算子这些软件设计。
+
+## 附：出处（都在本分支）
+
+报告里每个数对应的运行、脚本和期望值见 [`../miles-mi355x/REPRODUCE.md`](../miles-mi355x/REPRODUCE.md)「Report number -> source」；`bash ../miles-mi355x/repro/run_all.sh` 从入库的逐步汇总数据重算全部可复算的数，并重画本报告的收敛图（与 `charts/miles-convergence.svg` 逐字节相同）。完整日志不入库，只放复算所需的逐步指标和从日志里摘出的事件行。
+
+- Miles 移植：基于公开镜像 `radixark/miles:deepseek-v41`；补丁在 `../miles-mi355x/patches/`，各级启动命令由 `../miles-mi355x/driver/miles_cmd.py` 生成，说明见 [`../miles-mi355x/README.md`](../miles-mi355x/README.md)
+- AtomRL 一侧：本分支代码；D22 收敛例子是 `examples.yaml` 中的 `dsv41-flash-fullparam-milesd22-2node`，题序由 `tools/prepare_miles_d22.py` 生成，评分器为 `miles_math`
+- 第一、二、四节步时、分阶段和同步量：`../miles-mi355x/repro/timing/`（`ladder.py`、`compare.py`、`l4_steady.py`、`f1_numbers.py`）
+- 第三节收敛：`../miles-mi355x/repro/d22/`（`compare.py`、`truncation.py`、`decompose.py`、`plot_convergence.py`）
+- 第一节"三次独立复算"中，本分支复现的是从逐步表重算的一种
+- 不能用本分支脚本复算的（GB300 上的 1103–1359 s 与硬件基准、第 2 级内存核算、解码与 kernel 微基准、休眠 / 唤醒耗时、优化器单变量实验、2.44 / 2.46 TB、1485 s 那次的队列数）在 `REPRODUCE.md`「Not reproduced by this kit」中逐项注明；672 s、约 11 分钟和 626 GB 引自 Miles 公开文档
