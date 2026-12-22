@@ -14,8 +14,9 @@ from aiter.dist.utils import get_distributed_init_method, update_environment_var
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.model_engine.model_runner import ModelRunner
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput
+from atom.process_env import setup_rollout_runner_msccl
 from atom.rollout.capabilities import CapabilityProviderMixin
-from atom.rollout.memory_manager import MemoryManagerMixin
+from atom.rollout.memory_manager import MemoryManagerMixin, guards_recaptures
 from atom.rollout.rdma_weight_receiver import RDMAWeightReceiverMixin
 from atom.rollout.weight_updater import WeightUpdaterMixin
 from atom.utils.forward_context import get_forward_context
@@ -59,8 +60,15 @@ class RLHFModelRunner(
         self._init_weight_updater()
         self._init_rdma_receiver(config)
         self._init_memory_manager()
+        # Before `super().__init__`, which builds the communicators (RCCL reads
+        # MSCCL's variable then) and captures the graphs.
+        self._pin_capture_stream = guards_recaptures(config)
+        if self._pin_capture_stream:
+            setup_rollout_runner_msccl(config)
         super().__init__(rank, config)
         self._check_true_vocab_size(config)
+        # Before any sleep, not in one: see `_reserve_kept_host_memory`.
+        self._reserve_kept_host_memory()
 
     def _check_true_vocab_size(self, config) -> None:
         """Refuse a value that would mask nothing, rather than mask nothing.

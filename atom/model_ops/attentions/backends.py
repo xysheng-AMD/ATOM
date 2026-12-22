@@ -583,6 +583,11 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    def holds_kv_pools(self) -> bool:
+        """Whether this builder holds pools it allocated itself, outside the
+        runner's paged buffer, that `release_kv_pools` frees."""
+        return False
+
     def release_kv_pools(self) -> None:
         """Drop the backing of every pool this builder holds, keeping the
         declarations. A rollout sleep frees the runner's paged buffer, and a

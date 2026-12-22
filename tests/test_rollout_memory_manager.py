@@ -78,6 +78,12 @@ class _ValueScaledAttention(nn.Module):
         self.attn = _CacheOwner()
 
 
+def test_clear_kv_cache_without_a_shared_pool():
+    """A runner whose attention builders own every pool (DeepSeek-V4.1) never
+    sets `kv_cache`; the clear that ends every weight sync must still pass."""
+    assert MemoryManagerMixin.clear_kv_cache(SimpleNamespace(label="test")) is True
+
+
 def test_release_kv_cache_drops_runner_and_module_tail_references(monkeypatch):
     owner = _CacheOwner()
     runner = SimpleNamespace(
