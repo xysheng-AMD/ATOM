@@ -1013,7 +1013,9 @@ class RewardConfig:
     # The REWARD_REGISTRY scorer every trainer scores math rollouts with
     # (score_math_responses): "dapo" (math_reward.compute_score, string match on
     # the last Answer: line or \boxed{}, +-1) or "hf_math_verify" (NeMo-RL's
-    # symbolic Math-Verify check, 1 / 0) in ``num_workers`` spawned processes.
+    # symbolic Math-Verify check, 1 / 0) in ``num_workers`` spawned processes,
+    # or "miles_math" (Miles' --rm-type math: the last \boxed{} graded by
+    # grade_answer_verl, 1 / 0).
     scorer: str = "dapo"
     num_workers: int = 8
 
