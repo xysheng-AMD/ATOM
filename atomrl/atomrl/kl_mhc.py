@@ -4,7 +4,8 @@
 
 """Local adapter for the two frozen layer-0 mHC projections only."""
 
-import os
+# import order kept as in the measured runs (I001)
+import os  # noqa: I001
 import torch
 
 

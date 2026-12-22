@@ -9,7 +9,8 @@ MXFP8 values and preserves the input derivative for a frozen LoRA base.
 No sampler outputs, token LPs, or inference caches are consumed here.
 """
 
-import json
+# import order kept as in the measured runs (I001)
+import json  # noqa: I001
 from pathlib import Path
 import torch
 from safetensors import safe_open

@@ -71,8 +71,10 @@ def _chain():
     for d in entries[start:]:
         f = os.path.join(d, "sitecustomize.py")
         if os.path.isfile(f) and d != _HERE:
-            exec(
-                compile(open(f).read(), f, "exec"),
+            # runs the next sitecustomize on sys.path (S102)
+            exec(  # noqa: S102
+                # one-shot open, closed as the expression ends (SIM115)
+                compile(open(f).read(), f, "exec"),  # noqa: SIM115
                 {"__name__": "sitecustomize_chained_evid", "__file__": f},
             )
             return f
@@ -120,7 +122,8 @@ def modules_report(rank):
             "kernels_packed.Adapter": kp.Adapter is ad.Adapter,
             "ep_packed.Slot.backward": ep.Slot.backward is sv.backward,
         }
-    except Exception as e:  # noqa: BLE001  (a missing module is itself the finding)
+    # evidence hook: never stops the run (BLE001)
+    except Exception as e:  # noqa: BLE001
         bind = {"error": repr(e)}
     flags = {
         "C1": getattr(kd, "C1", None),
@@ -218,13 +221,13 @@ def param_checksum(module):
             if size >= (256 << 20):
                 flush()
         flush()
-        return dict(
-            params=n,
-            words=words,
-            s1=int(s1.item()) if s1 is not None else 0,
-            s2=int(s2.item()) if s2 is not None else 0,
-            device=str(dev),
-        )
+        return {
+            "params": n,
+            "words": words,
+            "s1": int(s1.item()) if s1 is not None else 0,
+            "s2": int(s2.item()) if s2 is not None else 0,
+            "device": str(dev),
+        }
 
 
 def patch(mod):
@@ -239,6 +242,7 @@ def patch(mod):
             state["checked"] = True
             try:
                 modules_report(self.rank)
+            # evidence hook: never stops the run (BLE001)
             except Exception as e:  # noqa: BLE001
                 print(f"C37_MODULES rank={self.rank} ok=0 error={e!r}", flush=True)
 
@@ -275,6 +279,7 @@ def patch(mod):
                 flush=True,
             )
             _write(f"params-step{self.step:02d}-rank{self.rank:02d}.json", rec)
+        # evidence hook: never stops the run (BLE001)
         except Exception as e:  # noqa: BLE001
             print(
                 f"C37_PARAMS step={self.step} rank={self.rank} error={e!r}", flush=True

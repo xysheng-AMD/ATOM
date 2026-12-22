@@ -4,7 +4,8 @@
 
 """Same K accumulation, dtype and tile for all M in both ATOM and AtomRL."""
 
-from functools import lru_cache
+# import order kept as in the measured runs (I001)
+from functools import lru_cache  # noqa: I001
 import torch
 
 

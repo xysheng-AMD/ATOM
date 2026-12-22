@@ -25,26 +25,48 @@ Gates (all must hold for VALID): G1 steps 1..100; G2 evals at 0, 10 .. 100 with 
 equal s100-1's every step; G5tf IS active (0 < rollout_is_mean <= 2) and ratio 1 (actor/ppo_kl == 0 and pg_clipfrac == 0)
 and a finite entropy, every step; G6 mismatch metrics every step; G7 last segment exit=0.
 Secondary (report only): validation 0..100 vs k100 / s100 means (2se = 0.026), reward/accuracy 91-100, grad_norm windows, k3
-median (P2's rollout-side caliber differs: unreported positions filled with the update's own log-prob), D30."""
-import importlib.util, math, statistics as st, sys
+median (P2's rollout-side caliber differs: unreported positions filled with the update's own log-prob), D30.
+"""
+
+import importlib.util
+import math
+import statistics as st
+import sys
 from pathlib import Path
 
 TF = Path(__file__).resolve().parent
 D = TF.parent / "data" / "collapse"
-spec = importlib.util.spec_from_file_location("cmpc", TF / "cmpc.py"); cmpc = importlib.util.module_from_spec(spec); spec.loader.exec_module(cmpc)
+spec = importlib.util.spec_from_file_location("cmpc", TF / "cmpc.py")
+cmpc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cmpc)
 HI, LO, SLOPE_D, RISE_S, RISE_E = 0.33, 0.26, -0.0025, 0.0025, 0.45
 LR = 3e-05
-W = [(1, 10), (11, 20), (21, 30), (31, 40), (41, 50), (51, 60), (61, 70), (71, 80), (81, 90), (91, 100)]
-VAL_K = {80: 0.799, 90: 0.799, 100: 0.812}   # k100a/b means (READ-T100 §3)
-VAL_S = {80: 0.750, 90: 0.746, 100: 0.711}   # s100 means
+W = [
+    (1, 10),
+    (11, 20),
+    (21, 30),
+    (31, 40),
+    (41, 50),
+    (51, 60),
+    (61, 70),
+    (71, 80),
+    (81, 90),
+    (91, 100),
+]
+VAL_K = {80: 0.799, 90: 0.799, 100: 0.812}  # k100a/b means (READ-T100 §3)
+VAL_S = {80: 0.750, 90: 0.746, 100: 0.711}  # s100 means
 SE2 = 0.026
 
 
 def load(*paths):
-    d = dict(steps={}, evals={}, segs=[], tb=0)
+    d = {"steps": {}, "evals": {}, "segs": [], "tb": 0}
     for p in paths:
-        x = cmpc.parse(open(p, errors="replace").read())
-        d["steps"].update(x["steps"]); d["evals"].update(x["evals"]); d["segs"] += x["segs"]; d["tb"] += x["tb"]
+        # one-shot open, closed as the expression ends (SIM115)
+        x = cmpc.parse(open(p, errors="replace").read())  # noqa: SIM115
+        d["steps"].update(x["steps"])
+        d["evals"].update(x["evals"])
+        d["segs"] += x["segs"]
+        d["tb"] += x["tb"]
     return d
 
 
@@ -61,8 +83,15 @@ def ser(d, key):
 
 def ent(d, proxy=False):
     if proxy:
-        return {s: cmpc.PA + cmpc.PB * f for s, f in ser(d, "mismatch/frac_abs_gt_0.1").items()}
-    return {s: e for s, e in ((s, ent_of(kv)) for s, kv in d["steps"].items()) if e is not None and math.isfinite(e)}
+        return {
+            s: cmpc.PA + cmpc.PB * f
+            for s, f in ser(d, "mismatch/frac_abs_gt_0.1").items()
+        }
+    return {
+        s: e
+        for s, e in ((s, ent_of(kv)) for s, kv in d["steps"].items())
+        if e is not None and math.isfinite(e)
+    }
 
 
 def wmean(x, lo, hi, f=st.mean):
@@ -74,7 +103,8 @@ def slope(x, lo, hi):
     pts = [(s, x[s]) for s in range(lo, hi + 1) if s in x]
     if len(pts) < hi - lo + 1:
         return None
-    mx = st.mean(a for a, _ in pts); my = st.mean(b for _, b in pts)
+    mx = st.mean(a for a, _ in pts)
+    my = st.mean(b for _, b in pts)
     return sum((a - mx) * (b - my) for a, b in pts) / sum((a - mx) ** 2 for a, _ in pts)
 
 
@@ -92,7 +122,9 @@ def classify(e):
     S = slope(e, 81, 100)
     if n < 10 or S is None:
         return "INCOMPLETE", [], E, S
-    E, S = round(E, 6), round(S, 6)  # compared at 6 decimals (READ-TF §2), so exact boundary values are not float noise
+    E, S = round(E, 6), round(
+        S, 6
+    )  # compared at 6 decimals (READ-TF §2), so exact boundary values are not float noise
     if E >= HI:
         cls = "NO_COLLAPSE_100" if S > SLOPE_D else "DELAYED_100"
     elif E > LO:
@@ -112,7 +144,9 @@ def classify(e):
 def classify_f_proxy(d):
     """READ-N2 §1 F rule (proxy entropy + k3), used only by the selftest to reproduce RESULT-final's F classes."""
     p = ent(d, proxy=True)
-    E, n = wmean(p, 91, 100); S = slope(p, 81, 100); k3, _ = wmean(ser(d, "mismatch/k3_kl"), 91, 100, st.median)
+    E, n = wmean(p, 91, 100)
+    S = slope(p, 81, 100)
+    k3, _ = wmean(ser(d, "mismatch/k3_kl"), 91, 100, st.median)
     if n < 10:
         return "INCOMPLETE", E, S, k3
     if E <= LO and k3 >= 0.1:
@@ -124,33 +158,60 @@ def classify_f_proxy(d):
 
 def s100_prompts():
     d = load(D / "s100-1.log")
-    return {s: tuple(kv.get(f"prompt_length/{k}") for k in ("mean", "max", "min")) for s, kv in d["steps"].items()}
+    return {
+        s: tuple(kv.get(f"prompt_length/{k}") for k in ("mean", "max", "min"))
+        for s, kv in d["steps"].items()
+    }
 
 
 def gates(d, ref=None):
     ref = s100_prompts() if ref is None else ref
     bad, stp = [], d["steps"]
     if sorted(stp) != list(range(1, 101)):
-        ks = sorted(stp); bad.append(f"G1 steps {ks[:1]}..{ks[-1:]} n={len(ks)} != 1..100")
+        ks = sorted(stp)
+        bad.append(f"G1 steps {ks[:1]}..{ks[-1:]} n={len(ks)} != 1..100")
     ev = [g for g in range(0, 101, 10) if d["evals"].get(g, (0, 0))[1] != 1024]
     if ev:
         bad.append(f"G2 evaluations missing / n != 1024 at {ev}")
     x = [s for s, kv in stp.items() if abs(kv.get("actor/lr", -1) - LR) > 1e-12]
     if x:
         bad.append(f"G3 lr != 3e-5 at {sorted(x)[:5]}")
-    x = [s for s, kv in stp.items() if s in ref and tuple(kv.get(f"prompt_length/{k}") for k in ("mean", "max", "min")) != ref[s]]
+    x = [
+        s
+        for s, kv in stp.items()
+        if s in ref
+        and tuple(kv.get(f"prompt_length/{k}") for k in ("mean", "max", "min"))
+        != ref[s]
+    ]
     if x:
         bad.append(f"G4 prompt set differs from s100 at {sorted(x)[:5]}")
-    x = [s for s, kv in stp.items() if not (0 < kv.get("rollout_corr/rollout_is_mean", -1) <= 2.0)]
+    x = [
+        s
+        for s, kv in stp.items()
+        if not (0 < kv.get("rollout_corr/rollout_is_mean", -1) <= 2.0)
+    ]
     if x:
         bad.append(f"G5tf rollout_is_mean missing / outside (0, 2] at {sorted(x)[:5]}")
-    x = [s for s, kv in stp.items() if any(kv.get(k, 0) != 0 for k in ("actor/ppo_kl", "ppo_kl", "pg_clipfrac")) or "pg_clipfrac" not in kv]
+    x = [
+        s
+        for s, kv in stp.items()
+        if any(kv.get(k, 0) != 0 for k in ("actor/ppo_kl", "ppo_kl", "pg_clipfrac"))
+        or "pg_clipfrac" not in kv
+    ]
     if x:
         bad.append(f"G5tf ratio not 1 (ppo_kl / pg_clipfrac != 0) at {sorted(x)[:5]}")
-    x = [s for s, kv in stp.items() if ent_of(kv) is None or not math.isfinite(ent_of(kv))]
+    x = [
+        s
+        for s, kv in stp.items()
+        if ent_of(kv) is None or not math.isfinite(ent_of(kv))
+    ]
     if x:
         bad.append(f"G5tf no finite entropy at {sorted(x)[:5]}")
-    x = [s for s, kv in stp.items() if "mismatch/k3_kl" not in kv or kv.get("mismatch/frac_abs_gt_0.1", 0) <= 0]
+    x = [
+        s
+        for s, kv in stp.items()
+        if "mismatch/k3_kl" not in kv or kv.get("mismatch/frac_abs_gt_0.1", 0) <= 0
+    ]
     if x:
         bad.append(f"G6 mismatch metrics missing at {sorted(x)[:5]}")
     last = d["segs"][-1]["exit"] if d["segs"] else "exit=none"
@@ -166,27 +227,57 @@ def fmt(v, n=4):
 def report(name, d, out=print, ref=None, proxy=False):
     g = gates(d, ref)
     out(f"GATE {name} " + ("ok" if not g else "; ".join(g)))
-    out(f"VALID {name} {'VALID' if not g else 'INVALID'} tracebacks/errors={d['tb']} segments={[s['name'] + ':' + s['exit'] for s in d['segs']]}")
+    out(
+        f"VALID {name} {'VALID' if not g else 'INVALID'} tracebacks/errors={d['tb']} segments={[s['name'] + ':' + s['exit'] for s in d['segs']]}"
+    )
     e = ent(d, proxy)
     out(f"ENT {name} " + " ".join(f"{a}-{b}:{fmt(wmean(e, a, b)[0])}" for a, b in W))
     cls, flags, E, S = classify(e)
-    out(f"SLOPE {name} 51-70={fmt(slope(e, 51, 70), 4)} 81-100={fmt(S, 4)} D30={d30(e)}")
-    out(f"CLASS {name} {cls}{''.join(' ' + f for f in flags)} E91-100={fmt(E)} S81-100={'-' if S is None else f'{S:+.4f}'}"
-        f"{'' if not g else ' (INVALID run: class reported, not read)'}")
-    acc = ser(d, "reward/accuracy"); gn = ser(d, "actor/grad_norm"); k3 = ser(d, "mismatch/k3_kl"); ris = ser(d, "rollout_corr/rollout_is_mean")
-    out(f"ACC {name} " + " ".join(f"{a}-{b}:{fmt(wmean(acc, a, b)[0])}" for a, b in W) + " (k100 91-100 0.744, s100 0.682)")
-    out(f"GN {name} 61-70={fmt(wmean(gn, 61, 70)[0], 5)} 91-100={fmt(wmean(gn, 91, 100)[0], 5)} (k100 91-100 0.0041 / 0.0033; s100 0.0266 / 0.0270)")
-    out(f"K3MED {name} " + " ".join(f"{a}-{b}:{fmt(wmean(k3, a, b, st.median)[0])}" for a, b in W[6:]) + " (caliber: report only)")
-    out(f"IS {name} mean={fmt(wmean(ris, 1, 100)[0])} min={fmt(min(ris.values(), default=None))} max={fmt(max(ris.values(), default=None))}")
+    out(
+        f"SLOPE {name} 51-70={fmt(slope(e, 51, 70), 4)} 81-100={fmt(S, 4)} D30={d30(e)}"
+    )
+    out(
+        f"CLASS {name} {cls}{''.join(' ' + f for f in flags)} E91-100={fmt(E)} S81-100={'-' if S is None else f'{S:+.4f}'}"
+        f"{'' if not g else ' (INVALID run: class reported, not read)'}"
+    )
+    acc = ser(d, "reward/accuracy")
+    gn = ser(d, "actor/grad_norm")
+    k3 = ser(d, "mismatch/k3_kl")
+    ris = ser(d, "rollout_corr/rollout_is_mean")
+    out(
+        f"ACC {name} "
+        + " ".join(f"{a}-{b}:{fmt(wmean(acc, a, b)[0])}" for a, b in W)
+        + " (k100 91-100 0.744, s100 0.682)"
+    )
+    out(
+        f"GN {name} 61-70={fmt(wmean(gn, 61, 70)[0], 5)} 91-100={fmt(wmean(gn, 91, 100)[0], 5)} (k100 91-100 0.0041 / 0.0033; s100 0.0266 / 0.0270)"
+    )
+    out(
+        f"K3MED {name} "
+        + " ".join(f"{a}-{b}:{fmt(wmean(k3, a, b, st.median)[0])}" for a, b in W[6:])
+        + " (caliber: report only)"
+    )
+    out(
+        f"IS {name} mean={fmt(wmean(ris, 1, 100)[0])} min={fmt(min(ris.values(), default=None))} max={fmt(max(ris.values(), default=None))}"
+    )
     v = d["evals"]
     vt = []
     for s in (80, 90, 100):
         if s in v:
             a = v[s][0]
-            vk = "low" if a < VAL_K[s] - SE2 else ("high" if a > VAL_K[s] + SE2 else "~")
-            vs = "low" if a < VAL_S[s] - SE2 else ("high" if a > VAL_S[s] + SE2 else "~")
+            vk = (
+                "low" if a < VAL_K[s] - SE2 else ("high" if a > VAL_K[s] + SE2 else "~")
+            )
+            vs = (
+                "low" if a < VAL_S[s] - SE2 else ("high" if a > VAL_S[s] + SE2 else "~")
+            )
             vt.append(f"{s}:{a:.4f}(vs k100 {vk}, vs s100 {vs})")
-    out(f"VAL {name} " + " ".join(f"{s}:{v[s][0]:.4f}" for s in sorted(v)) + " | " + " ".join(vt))
+    out(
+        f"VAL {name} "
+        + " ".join(f"{s}:{v[s][0]:.4f}" for s in sorted(v))
+        + " | "
+        + " ".join(vt)
+    )
     return cls, flags, E, S, (not g)
 
 
@@ -194,8 +285,17 @@ def merge(c1, c2):
     """READ-TF §3: two runs of the arm -> merged class and the answer to the question."""
     (a, fa), (b, fb) = c1, c2
     if "INCOMPLETE" in (a, b):
-        return "INCOMPLETE (n<2 complete: the complete run is read as n=1, READ-TF §3)", "INCOMPLETE"
-    k = lambda c, f: c if c != "NO_COLLAPSE_100" else ("STABLE" if "STABLE" in f else ("RISING_S" if "RISING_S" in f else "HIGH"))
+        return (
+            "INCOMPLETE (n<2 complete: the complete run is read as n=1, READ-TF §3)",
+            "INCOMPLETE",
+        )
+    k = lambda c, f: (
+        c
+        if c != "NO_COLLAPSE_100"
+        else (
+            "STABLE" if "STABLE" in f else ("RISING_S" if "RISING_S" in f else "HIGH")
+        )
+    )
     ka, kb = k(a, fa), k(b, fb)
     if ka == kb == "STABLE":
         return "STABLE n=2", "YES_LIKE_K100"
@@ -206,7 +306,10 @@ def merge(c1, c2):
     if ka == kb == "COLLAPSE_100":
         return "COLLAPSE_100 n=2", "NO_LIKE_S100"
     if "COLLAPSE_100" in (ka, kb):
-        return f"inconsistent ({ka} / {kb}): at least one collapses by step 100", "NO_AT_LEAST_ONE_COLLAPSES"
+        return (
+            f"inconsistent ({ka} / {kb}): at least one collapses by step 100",
+            "NO_AT_LEAST_ONE_COLLAPSES",
+        )
     if {ka, kb} == {"STABLE", "RISING_S"}:
         return "NO_COLLAPSE_100 n=2, one rising (inconsistent)", "NOT_SHOWN_ONE_RISES"
     if ka == kb:
@@ -239,66 +342,160 @@ def selftest():
         "F2+y": load(D / "F2.log", D / "F2-cont2.log"),
     }
     want = {  # RESULT-final-1220 (n=2 table) and RESULT-final's k100 / s100 rows
-        "T2+x": ("NO_COLLAPSE_100", ["RISING_S"], 1.136, 0.0130), "T1+x": ("NO_COLLAPSE_100", ["RISING_S"], 1.786, 0.0554),
-        "k100-1": ("NO_COLLAPSE_100", ["STABLE"], 0.378, -0.0010), "k100-2": ("NO_COLLAPSE_100", ["STABLE"], 0.363, -0.0001),
-        "s100-1": ("COLLAPSE_100", [], 0.029, -0.0027), "s100-2": ("COLLAPSE_100", [], 0.028, -0.0018),
+        "T2+x": ("NO_COLLAPSE_100", ["RISING_S"], 1.136, 0.0130),
+        "T1+x": ("NO_COLLAPSE_100", ["RISING_S"], 1.786, 0.0554),
+        "k100-1": ("NO_COLLAPSE_100", ["STABLE"], 0.378, -0.0010),
+        "k100-2": ("NO_COLLAPSE_100", ["STABLE"], 0.363, -0.0001),
+        "s100-1": ("COLLAPSE_100", [], 0.029, -0.0027),
+        "s100-2": ("COLLAPSE_100", [], 0.028, -0.0018),
     }
     ok = tot = 0
     ref = s100_prompts()
+
     def chk(name, cond, msg):
         nonlocal ok, tot
-        tot += 1; ok += bool(cond); print(f"{'PASS' if cond else 'FAIL'} {name}: {msg}")
+        tot += 1
+        ok += bool(cond)
+        print(f"{'PASS' if cond else 'FAIL'} {name}: {msg}")
+
     for n, (wc, wf, wE, wS) in want.items():
         cls, fl, E, S = classify(ent(runs[n]))
-        chk(n, cls == wc and fl == wf and abs(E - wE) < 0.0015 and abs(S - wS) < 0.00015, f"{cls} {fl} E={E:.4f} S={S:+.4f} (want {wc} {wf} {wE} {wS:+.4f})")
-    for n, wc, wE, wk in (("F1+x", "COLLAPSE_100", 0.190, 0.844), ("F2+y", "PARTIAL_100", 0.262, 0.160)):
+        chk(
+            n,
+            cls == wc and fl == wf and abs(E - wE) < 0.0015 and abs(S - wS) < 0.00015,
+            f"{cls} {fl} E={E:.4f} S={S:+.4f} (want {wc} {wf} {wE} {wS:+.4f})",
+        )
+    for n, wc, wE, wk in (
+        ("F1+x", "COLLAPSE_100", 0.190, 0.844),
+        ("F2+y", "PARTIAL_100", 0.262, 0.160),
+    ):
         cls, E, S, k3 = classify_f_proxy(runs[n])
-        chk(n + " (READ-N2 proxy rule)", cls == wc and abs(E - wE) < 0.0015 and abs(k3 - wk) < 0.0015, f"{cls} proxy E={E:.4f} k3med={k3:.4f} (want {wc} {wE} {wk})")
+        chk(
+            n + " (READ-N2 proxy rule)",
+            cls == wc and abs(E - wE) < 0.0015 and abs(k3 - wk) < 0.0015,
+            f"{cls} proxy E={E:.4f} k3med={k3:.4f} (want {wc} {wE} {wk})",
+        )
     # gates: real runs fail exactly the gates they should (none of them is T+F)
-    g = gates(runs["T1+x"], ref); chk("gates T1+x", any("G5tf ratio" in b for b in g) and not any("G5tf rollout_is" in b or "G1" in b for b in g), "; ".join(g)[:200])
-    g = gates(runs["k100-1"], ref); chk("gates k100-1", any("G5tf rollout_is" in b for b in g) and not any("G5tf ratio" in b or "G4" in b for b in g), "; ".join(g)[:200])
-    g = gates(runs["F2+y"], ref); chk("gates F2+y", any("G5tf rollout_is" in b for b in g) and any("entropy" in b for b in g), "; ".join(g)[:200])
-    g = gates(runs["s100-1"], ref); chk("gates s100-1 (G4 ok against itself)", not any("G4" in b for b in g) and not any("G1" in b for b in g), "; ".join(g)[:200])
+    g = gates(runs["T1+x"], ref)
+    chk(
+        "gates T1+x",
+        any("G5tf ratio" in b for b in g)
+        and not any("G5tf rollout_is" in b or "G1" in b for b in g),
+        "; ".join(g)[:200],
+    )
+    g = gates(runs["k100-1"], ref)
+    chk(
+        "gates k100-1",
+        any("G5tf rollout_is" in b for b in g)
+        and not any("G5tf ratio" in b or "G4" in b for b in g),
+        "; ".join(g)[:200],
+    )
+    g = gates(runs["F2+y"], ref)
+    chk(
+        "gates F2+y",
+        any("G5tf rollout_is" in b for b in g) and any("entropy" in b for b in g),
+        "; ".join(g)[:200],
+    )
+    g = gates(runs["s100-1"], ref)
+    chk(
+        "gates s100-1 (G4 ok against itself)",
+        not any("G4" in b for b in g) and not any("G1" in b for b in g),
+        "; ".join(g)[:200],
+    )
     # a synthetic VALID T+F run: T1+x with ratio zeroed (ratio 1) -> passes every gate; then cut to 95 steps -> G1 + INCOMPLETE
     import copy
+
     syn = copy.deepcopy(runs["T1+x"])
     for kv in syn["steps"].values():
-        kv["actor/ppo_kl"] = 0.0; kv["ppo_kl"] = 0.0; kv["pg_clipfrac"] = 0.0
-    syn["segs"] = [dict(name="TF2", exit="exit=0")]
-    chk("synthetic valid T+F", gates(syn, ref) == [], "; ".join(gates(syn, ref)) or "no gate failed")
-    cut = copy.deepcopy(syn); [cut["steps"].pop(s) for s in range(96, 101)]
-    chk("synthetic 95 steps", classify(ent(cut))[0] == "INCOMPLETE" and any(b.startswith("G1") for b in gates(cut, ref)), str(classify(ent(cut))[:2]))
-    syn2 = copy.deepcopy(syn); syn2["steps"][50]["entropy"] = float("nan"); syn2["steps"][50].pop("actor/entropy")
-    chk("synthetic nan entropy", any("finite entropy" in b for b in gates(syn2, ref)), "; ".join(gates(syn2, ref))[:120])
+        kv["actor/ppo_kl"] = 0.0
+        kv["ppo_kl"] = 0.0
+        kv["pg_clipfrac"] = 0.0
+    syn["segs"] = [{"name": "TF2", "exit": "exit=0"}]
+    chk(
+        "synthetic valid T+F",
+        gates(syn, ref) == [],
+        "; ".join(gates(syn, ref)) or "no gate failed",
+    )
+    cut = copy.deepcopy(syn)
+    [cut["steps"].pop(s) for s in range(96, 101)]
+    chk(
+        "synthetic 95 steps",
+        classify(ent(cut))[0] == "INCOMPLETE"
+        and any(b.startswith("G1") for b in gates(cut, ref)),
+        str(classify(ent(cut))[:2]),
+    )
+    syn2 = copy.deepcopy(syn)
+    syn2["steps"][50]["entropy"] = float("nan")
+    syn2["steps"][50].pop("actor/entropy")
+    chk(
+        "synthetic nan entropy",
+        any("finite entropy" in b for b in gates(syn2, ref)),
+        "; ".join(gates(syn2, ref))[:120],
+    )
+
     # boundaries (READ-T100 §2): E exactly 0.33 / 0.26, slopes exactly -0.0025 / +0.0025, E 0.45 vs 0.4501
     def flat(E, S):
         return {s: E + S * (s - 95.5) if s > 80 else E for s in range(1, 101)}
-    for (E, S), wc, wf in (((0.33, 0.0), "NO_COLLAPSE_100", ["STABLE"]), ((0.33, -0.0025), "DELAYED_100", []),
-                           ((0.329999, 0.0), "PARTIAL_100", []), ((0.26, 0.0), "COLLAPSE_100", []),
-                           ((0.260001, 0.0), "PARTIAL_100", []), ((0.40, 0.0025), "NO_COLLAPSE_100", ["RISING_S"]),
-                           ((0.45, 0.0), "NO_COLLAPSE_100", ["STABLE"]), ((0.4501, 0.0), "NO_COLLAPSE_100", ["HIGH"]),
-                           ((0.40, 0.002499), "NO_COLLAPSE_100", ["STABLE"]), ((0.46, 0.0), "NO_COLLAPSE_100", ["HIGH"]),
-                           ((0.46, 0.002499), "NO_COLLAPSE_100", ["HIGH"]), ((0.46, 0.0025), "NO_COLLAPSE_100", ["RISING_S"])):
+
+    for (E, S), wc, wf in (
+        ((0.33, 0.0), "NO_COLLAPSE_100", ["STABLE"]),
+        ((0.33, -0.0025), "DELAYED_100", []),
+        ((0.329999, 0.0), "PARTIAL_100", []),
+        ((0.26, 0.0), "COLLAPSE_100", []),
+        ((0.260001, 0.0), "PARTIAL_100", []),
+        ((0.40, 0.0025), "NO_COLLAPSE_100", ["RISING_S"]),
+        ((0.45, 0.0), "NO_COLLAPSE_100", ["STABLE"]),
+        ((0.4501, 0.0), "NO_COLLAPSE_100", ["HIGH"]),
+        ((0.40, 0.002499), "NO_COLLAPSE_100", ["STABLE"]),
+        ((0.46, 0.0), "NO_COLLAPSE_100", ["HIGH"]),
+        ((0.46, 0.002499), "NO_COLLAPSE_100", ["HIGH"]),
+        ((0.46, 0.0025), "NO_COLLAPSE_100", ["RISING_S"]),
+    ):
         cls, fl, e2, s2 = classify(flat(E, S))
-        chk(f"boundary E={E} S={S}", (cls, fl) == (wc, wf), f"{cls} {fl} E={e2:.6f} S={s2:+.6f}")
+        chk(
+            f"boundary E={E} S={S}",
+            (cls, fl) == (wc, wf),
+            f"{cls} {fl} E={e2:.6f} S={s2:+.6f}",
+        )
     # merges (READ-TF §3)
-    for c1, c2, wm in ((("NO_COLLAPSE_100", ["STABLE"]), ("NO_COLLAPSE_100", ["STABLE"]), "YES_LIKE_K100"),
-                       (("NO_COLLAPSE_100", ["RISING_S"]), ("NO_COLLAPSE_100", ["RISING_S"]), "NO_LIKE_T"),
-                       (("NO_COLLAPSE_100", ["HIGH"]), ("NO_COLLAPSE_100", ["HIGH"]), "HIGH_FLAT"),
-                       (("NO_COLLAPSE_100", ["HIGH"]), ("NO_COLLAPSE_100", ["RISING_S"]), "PARTIAL"),
-                       (("NO_COLLAPSE_100", ["HIGH"]), ("NO_COLLAPSE_100", ["STABLE"]), "PARTIAL"),
-                       (("COLLAPSE_100", []), ("COLLAPSE_100", []), "NO_LIKE_S100"),
-                       (("COLLAPSE_100", []), ("NO_COLLAPSE_100", ["STABLE"]), "NO_AT_LEAST_ONE_COLLAPSES"),
-                       (("NO_COLLAPSE_100", ["STABLE"]), ("NO_COLLAPSE_100", ["RISING_S"]), "NOT_SHOWN_ONE_RISES"),
-                       (("NO_COLLAPSE_100", ["STABLE"]), ("PARTIAL_100", []), "PARTIAL"),
-                       (("DELAYED_100", []), ("DELAYED_100", []), "PARTIAL"),
-                       (("INCOMPLETE", []), ("NO_COLLAPSE_100", ["STABLE"]), "INCOMPLETE")):
+    for c1, c2, wm in (
+        (
+            ("NO_COLLAPSE_100", ["STABLE"]),
+            ("NO_COLLAPSE_100", ["STABLE"]),
+            "YES_LIKE_K100",
+        ),
+        (
+            ("NO_COLLAPSE_100", ["RISING_S"]),
+            ("NO_COLLAPSE_100", ["RISING_S"]),
+            "NO_LIKE_T",
+        ),
+        (("NO_COLLAPSE_100", ["HIGH"]), ("NO_COLLAPSE_100", ["HIGH"]), "HIGH_FLAT"),
+        (("NO_COLLAPSE_100", ["HIGH"]), ("NO_COLLAPSE_100", ["RISING_S"]), "PARTIAL"),
+        (("NO_COLLAPSE_100", ["HIGH"]), ("NO_COLLAPSE_100", ["STABLE"]), "PARTIAL"),
+        (("COLLAPSE_100", []), ("COLLAPSE_100", []), "NO_LIKE_S100"),
+        (
+            ("COLLAPSE_100", []),
+            ("NO_COLLAPSE_100", ["STABLE"]),
+            "NO_AT_LEAST_ONE_COLLAPSES",
+        ),
+        (
+            ("NO_COLLAPSE_100", ["STABLE"]),
+            ("NO_COLLAPSE_100", ["RISING_S"]),
+            "NOT_SHOWN_ONE_RISES",
+        ),
+        (("NO_COLLAPSE_100", ["STABLE"]), ("PARTIAL_100", []), "PARTIAL"),
+        (("DELAYED_100", []), ("DELAYED_100", []), "PARTIAL"),
+        (("INCOMPLETE", []), ("NO_COLLAPSE_100", ["STABLE"]), "INCOMPLETE"),
+    ):
         m = merge(c1, c2)
         chk(f"merge {c1[0]}{c1[1]} + {c2[0]}{c2[1]}", m[1] == wm, f"{m}")
     # what the two real T runs would read as if they were the T+F pair (shape check of judge's output)
-    m = merge(classify(ent(runs["T2+x"]))[:2], classify(ent(runs["T1+x"]))[:2]); chk("merge T2+x / T1+x", m[1] == "NO_LIKE_T", str(m))
-    m = merge(classify(flat(0.46, 0.0))[:2], classify(flat(0.46, 0.0))[:2]); chk("merge flat E 0.46 S 0 x2 (review 中2)", m[1] == "HIGH_FLAT", str(m))
-    m = merge(classify(ent(runs["k100-1"]))[:2], classify(ent(runs["k100-2"]))[:2]); chk("merge k100-1 / k100-2", m[1] == "YES_LIKE_K100", str(m))
+    m = merge(classify(ent(runs["T2+x"]))[:2], classify(ent(runs["T1+x"]))[:2])
+    chk("merge T2+x / T1+x", m[1] == "NO_LIKE_T", str(m))
+    m = merge(classify(flat(0.46, 0.0))[:2], classify(flat(0.46, 0.0))[:2])
+    chk("merge flat E 0.46 S 0 x2 (review 中2)", m[1] == "HIGH_FLAT", str(m))
+    m = merge(classify(ent(runs["k100-1"]))[:2], classify(ent(runs["k100-2"]))[:2])
+    chk("merge k100-1 / k100-2", m[1] == "YES_LIKE_K100", str(m))
     print("--- full report of the synthetic valid T+F run (T1+x with ratio zeroed):")
     report("synthetic", syn, ref=ref)
     print(f"SELFTEST {ok}/{tot} {'PASS' if ok == tot else 'FAIL'}")
@@ -321,10 +518,20 @@ if __name__ == "__main__":
         m = merge(*cs)
         print(f"MERGE {m[0]}")
         print(f"ANSWER {m[1]}: {ANSWER[m[1]]}")
-        for p, nd in ((a[1], "TF1"), (a[2], "TF2")):  # READ-TF §4: the validation caveat of YES_LIKE_K100
+        for p, nd in (
+            (a[1], "TF1"),
+            (a[2], "TF2"),
+        ):  # READ-TF §4: the validation caveat of YES_LIKE_K100
             ev = load(p)["evals"]
             low = [s for s in (80, 90, 100) if s in ev and ev[s][0] < VAL_K[s] - SE2]
-            print(f"VALCAVEAT {nd} {len(low)} of 80/90/100 below the k100 mean by > 2se {low}"
-                  + (" -> must add: entropy stable but validation not at the KL=0 level" if len(low) >= 2 and m[1] == "YES_LIKE_K100" else ""))
+            print(
+                f"VALCAVEAT {nd} {len(low)} of 80/90/100 below the k100 mean by > 2se {low}"
+                + (
+                    " -> must add: entropy stable but validation not at the KL=0 level"
+                    if len(low) >= 2 and m[1] == "YES_LIKE_K100"
+                    else ""
+                )
+            )
     else:
-        print(__doc__); sys.exit(2)
+        print(__doc__)
+        sys.exit(2)

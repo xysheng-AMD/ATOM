@@ -4,14 +4,17 @@
 
 """Experimental EP8 forward: return one value per selected slot, not rounded EP8 partial sums."""
 
-from types import SimpleNamespace
+# import order kept as in the measured runs (I001)
+from types import SimpleNamespace  # noqa: I001
 import torch
 import torch.distributed as dist
 from frozen.slots import fused_moe_deterministic as plain
 from frozen.active_slots import fused_moe_with_adapters as active
 from kl_fixed_bf import fixed
 from kl_ep import exchange, group_slots
-from atom.model_ops.blockscale import quantize_fp8
+
+# import kept as in the measured runs (F401)
+from atom.model_ops.blockscale import quantize_fp8  # noqa: F401
 
 from intwire import encode, decode
 

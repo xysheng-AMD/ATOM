@@ -4,7 +4,8 @@
 
 """Accumulate in the original six-slot order, without allocating a dense [n,6,5120] tensor."""
 
-import triton
+# import order kept as in the measured runs (I001)
+import triton  # noqa: I001
 import triton.language as tl
 import torch
 

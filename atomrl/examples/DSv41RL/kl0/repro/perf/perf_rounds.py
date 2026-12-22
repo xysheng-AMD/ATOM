@@ -35,20 +35,21 @@ def timing(rows):  # = parity/tally.py main().timing
     sec = lambda x: x["native"]["timing_s/step"]
     warm = rows[1:]
     median = statistics.median
-    return dict(
-        median_s=median(map(sec, warm)),
-        seconds=[sec(x) for x in rows],
-        response_tokens=[x["valid"] for x in rows],
-        total_tokens=[x["total_tokens"] for x in rows],
-        total_tps_per_gpu=sum(x["total_tokens"] for x in warm)
+    return {
+        "median_s": median(map(sec, warm)),
+        "seconds": [sec(x) for x in rows],
+        "response_tokens": [x["valid"] for x in rows],
+        "total_tokens": [x["total_tokens"] for x in rows],
+        "total_tps_per_gpu": sum(x["total_tokens"] for x in warm)
         / (8 * sum(map(sec, warm))),
-        response_tps_per_gpu=sum(x["valid"] for x in warm) / (8 * sum(map(sec, warm))),
-        responses_per_second=1024 * len(warm) / sum(map(sec, warm)),
-        stage_median={
+        "response_tps_per_gpu": sum(x["valid"] for x in warm)
+        / (8 * sum(map(sec, warm))),
+        "responses_per_second": 1024 * len(warm) / sum(map(sec, warm)),
+        "stage_median": {
             k: median(x["native"]["timing_s/" + k] for x in warm)
             for k in ("gen", "old_log_prob", "update_actor", "update_weights")
         },
-    )
+    }
 
 
 def main():

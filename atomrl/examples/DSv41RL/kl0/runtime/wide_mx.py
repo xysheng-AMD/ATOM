@@ -4,7 +4,8 @@
 
 """Group32 MXFP8, one fixed K order for all physical M. All per-token inputs are local."""
 
-from functools import lru_cache
+# import order kept as in the measured runs (I001)
+from functools import lru_cache  # noqa: I001
 from decode_map import KERNELS
 import torch
 from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import (
@@ -18,7 +19,12 @@ from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import (
 
 @lru_cache(None)
 def dispatch(g, n, k):
-    scale = dict(x_scale_k=32, w_scale_n=32, w_scale_k=32, x_scale_transposed=False)
+    scale = {
+        "x_scale_k": 32,
+        "w_scale_n": 32,
+        "w_scale_k": 32,
+        "x_scale_transposed": False,
+    }
     for tier in (2048, 512, 256, 128, 16):
         try:
             cfg = parse_bmm_kernel_name(pick_bmm_kernel_name(g, tier, n, k))

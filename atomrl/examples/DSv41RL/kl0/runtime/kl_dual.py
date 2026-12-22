@@ -4,7 +4,8 @@
 
 """Independent, two-source BF16 sparse attention for CSA2."""
 
-import hashlib
+# import order kept as in the measured runs (I001)
+import hashlib  # noqa: I001
 import torch
 from atom.model_ops.v4_kernels.paged_2src import sparse_attn_v4_paged_2src
 import os as _os
@@ -88,7 +89,7 @@ def _c1_forward(q, w, c, l, i, s, scale):
     qc, kv = u.contiguous(), kvcat.contiguous()
     sink = s.detach().float().contiguous()
     idx = indices.to(torch.int32).contiguous()
-    b, n, h, d = qc.shape
+    b, n, h, _d = qc.shape
     out = torch.empty_like(qc)
     lse = torch.empty(b * n, h, device=qc.device, dtype=torch.float32)
     pre = [qc, kv, sink, idx, out, lse, None, float(scale)]
@@ -156,7 +157,7 @@ def _c1_unpend(pre):
 
 def _c1_backward(ctx, pre, dy):
     sa = _c1_sa()
-    q, w, c, l, i, s = ctx.saved_tensors
+    _q, w, c, _l, _i, s = ctx.saved_tensors
     if (
         pre[6] is None
     ):  # deferred and never flushed: launch it now (then it runs serially, as in the original)

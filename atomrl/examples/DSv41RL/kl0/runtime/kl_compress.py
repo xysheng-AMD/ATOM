@@ -4,7 +4,8 @@
 
 """Full-sequence ratio-2 KV compression shared by training forward and update replay."""
 
-from types import SimpleNamespace
+# import order kept as in the measured runs (I001)
+from types import SimpleNamespace  # noqa: I001
 import torch
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 from atom.model_ops.deepseek_v41.compressor import compress_batch

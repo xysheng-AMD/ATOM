@@ -4,12 +4,15 @@
 
 """Same 16-row router MFMA and part order in every CTA. Launch independent token tiles as grid Y."""
 
-import functools
+# import order kept as in the measured runs (I001)
+import functools  # noqa: I001
 import torch
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import gpu, range_constexpr
-from flydsl.expr.typing import Int64, T
+
+# import kept as in the measured runs (F401)
+from flydsl.expr.typing import Int64, T  # noqa: F401
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from atom.mono.device.ops import bf16_pair, kernel_symbol, launcher, row_sum, rsrc

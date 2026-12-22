@@ -33,8 +33,8 @@ import os
 
 import torch
 
-
-from atom.utils import envs
+# import kept as in the measured runs (F401)
+from atom.utils import envs  # noqa: F401
 
 try:
     import triton

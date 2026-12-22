@@ -4,9 +4,15 @@
 
 """Text-only layer-0 router on real inputs. EP placement is identity here."""
 
-import torch
+# import order kept as in the measured runs (I001)
+import torch  # noqa: I001
 from atom.model_ops.deepseek_v41.fused_route import _fused_route_kernel
-from atom.model_ops.deepseek_v41.router import router_logits, router_supported
+
+# import kept as in the measured runs (F401)
+from atom.model_ops.deepseek_v41.router import (
+    router_logits,  # noqa: F401
+    router_supported,  # noqa: F401
+)
 
 from router_tiles import tiles as fixed_logits
 

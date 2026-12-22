@@ -42,7 +42,7 @@ HZ = {
     "fan_sum": set(),
     "fan3": set(range(673, 716)),
 }
-FMODE = dict(fan1="X", fan_sum="W", fan3="X")
+FMODE = {"fan1": "X", "fan_sum": "W", "fan3": "X"}
 
 
 def _load(name, path):
@@ -79,17 +79,17 @@ STREAMS, SO, HOSTSERIAL, A43_SYNC, _ext = (
 )
 _Fan = None  # CPU test: a stand-in fan class handed to v4
 _Event = torch.cuda.Event  # CPU test: a stand-in event class for _x_issue
-STATS = dict(
-    calls=0,
-    x_calls=0,
-    x_items_fan1=0,
-    x_items_fan3=0,
-    x_fans_fan1=0,
-    x_fans_fan3=0,
-    gpu_ms=0.0,
-    timed=0,
-    fp_ok=bool(FP_OK),
-)
+STATS = {
+    "calls": 0,
+    "x_calls": 0,
+    "x_items_fan1": 0,
+    "x_items_fan3": 0,
+    "x_fans_fan1": 0,
+    "x_fans_fan3": 0,
+    "gpu_ms": 0.0,
+    "timed": 0,
+    "fp_ok": bool(FP_OK),
+}
 _XN = {}  # per call: {fan: dict(items, fans, rows)}
 _TEV = []
 _orig_issue = V4._issue_c
@@ -102,7 +102,7 @@ def _x_issue(fan, plan, name, weights, *tensors):
     rest = [(k, j, p) for k, j, p in plan if (p.stop - p.start) not in HZ[name]]
     try:
         if hz and fan.side:
-            xn = _XN.setdefault(name, dict(items=0, fans=0, rows=[]))
+            xn = _XN.setdefault(name, {"items": 0, "fans": 0, "rows": []})
             xn["fans"] += 1
             for k, j, p in hz:
                 for s in fan.side:

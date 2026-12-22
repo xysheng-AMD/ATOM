@@ -27,7 +27,7 @@ sys.path.insert(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"
     ),
 )
-import fp74  # noqa: E402
+import fp74
 
 CARD = int(os.environ["CARD"])
 OUT = os.environ.get("OUT", "/out")
@@ -66,18 +66,20 @@ t = threading.Thread(target=other)
 t.start()
 t.join()
 json.dump(
-    dict(card=CARD, main=main_rows, thread=band),
-    open(os.path.join(OUT, "rows.json"), "w"),
+    {"card": CARD, "main": main_rows, "thread": band},
+    # one-shot open, closed as the expression ends (SIM115)
+    open(os.path.join(OUT, "rows.json"), "w"),  # noqa: SIM115
 )
 json.dump(
-    dict(
-        fp=fp74.fingerprint(),
-        loaded=fp74.loaded_hipblaslt(),
-        torch=torch.__version__,
-        hip=getattr(torch.version, "hip", None),
-        device=torch.cuda.get_device_name(),
-    ),
-    open(os.path.join(OUT, "fp.json"), "w"),
+    {
+        "fp": fp74.fingerprint(),
+        "loaded": fp74.loaded_hipblaslt(),
+        "torch": torch.__version__,
+        "hip": getattr(torch.version, "hip", None),
+        "device": torch.cuda.get_device_name(),
+    },
+    # one-shot open, closed as the expression ends (SIM115)
+    open(os.path.join(OUT, "fp.json"), "w"),  # noqa: SIM115
     sort_keys=True,
 )
 print("SELF74_MAP_DONE", CARD, len(main_rows), len(band), flush=True)

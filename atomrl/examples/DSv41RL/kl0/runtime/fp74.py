@@ -44,7 +44,8 @@ def _torch_lib():
     spec = importlib.util.find_spec("torch")
     if spec is None or not spec.submodule_search_locations:
         return None
-    return os.path.join(list(spec.submodule_search_locations)[0], "lib")
+    # one search location (RUF015)
+    return os.path.join(list(spec.submodule_search_locations)[0], "lib")  # noqa: RUF015
 
 
 def fingerprint():
@@ -70,13 +71,14 @@ def fingerprint():
         for k, v in sorted(os.environ.items())
         if k.startswith(ENV_PREFIXES) and k not in ENV_IGNORE
     }
-    return dict(files=n, listing_sha256=h.hexdigest(), env=env)
+    return {"files": n, "listing_sha256": h.hexdigest(), "env": env}
 
 
 def loaded_hipblaslt():
     """Path of the libhipblaslt this process has mapped (None if not loaded yet); reported only."""
     try:
-        for line in open("/proc/self/maps"):
+        # one-shot open, closed as the expression ends (SIM115)
+        for line in open("/proc/self/maps"):  # noqa: SIM115
             p = line.split()[-1]
             if "libhipblaslt" in os.path.basename(p):
                 return os.path.realpath(p)
@@ -90,7 +92,8 @@ def check(path):
     if not path:
         return False, "KL_X74_FP unset"
     try:
-        rec = json.load(open(path))
+        # one-shot open, closed as the expression ends (SIM115)
+        rec = json.load(open(path))  # noqa: SIM115
     except (OSError, ValueError) as e:
         return False, f"self-check file {path}: {e!r}"
     if rec.get("verdict") != "SELF74_OK":

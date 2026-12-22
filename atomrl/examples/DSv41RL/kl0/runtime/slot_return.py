@@ -4,7 +4,8 @@
 
 """Scatter EP8 replies into canonical six-slot order while unpacking the original bit patterns."""
 
-import torch
+# import order kept as in the measured runs (I001)
+import torch  # noqa: I001
 import triton
 import triton.language as tl
 from intwire import encode, decode

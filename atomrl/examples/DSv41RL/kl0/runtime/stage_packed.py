@@ -7,7 +7,8 @@ A checkpoint provides only frozen weights. No token logits or hidden state are
 read from diagnostics. All adapted tensors are the trainable stage parameters.
 """
 
-import contextlib, json, os
+# import order kept as in the measured runs (I001)
+import contextlib, json, os  # noqa: I001
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,9 @@ from atomrl.kl_mhc import FrozenSeam, NativePost
 from atomrl.kl_engram import forward as engram
 from atom.model_ops.blockscale import dequantize_fp8_weight, quantize_fp8
 from atom.model_ops.layernorm import rmsnorm2d_fwd_
-from frozen.load import _expert_weights, _Experts
+
+# import kept as in the measured runs (F401)
+from frozen.load import _expert_weights, _Experts  # noqa: F401
 import kernels_packed as kernels
 from kl_projection import FrozenQKV
 from kl_output_c import FrozenOutput

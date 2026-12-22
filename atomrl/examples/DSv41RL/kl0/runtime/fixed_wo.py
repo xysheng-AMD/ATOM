@@ -4,7 +4,8 @@
 
 """Apply the accepted M=128 FlyDSL dispatch to many row tiles without changing its split-K order."""
 
-import torch
+# import order kept as in the measured runs (I001)
+import torch  # noqa: I001
 from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import run_bmm_a8w8_mxfp8_gfx950
 from aiter.ops.quant import per_1x32_mx_quant_hip
 from aiter import dtypes

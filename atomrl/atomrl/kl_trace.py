@@ -4,7 +4,8 @@
 
 """Read-only taps of a LoRA optimizer step, one file per rank. No metric substitution."""
 
-import os
+# import order kept as in the measured runs (I001)
+import os  # noqa: I001
 from pathlib import Path
 import torch
 from torch import distributed as dist
@@ -21,7 +22,12 @@ def observe_pack(engine, rows, inputs):
     assert not rows or [int(r[2]) for r in rows] == lens
     assert len(lens) * max(lens) <= limit
     packs.append(
-        dict(update=update, rows=[int(r[0]) for r in rows], lengths=lens, budget=limit)
+        {
+            "update": update,
+            "rows": [int(r[0]) for r in rows],
+            "lengths": lens,
+            "budget": limit,
+        }
     )
 
 
@@ -60,16 +66,16 @@ class Observer:
         assert ((mask == 0) | (mask == 1)).all()
         tgt = ids[start + 1 : start + 1 + len(m)]
         assert len(tgt) == len(m)
-        self.rows[r] = dict(
-            r=r,
-            start=int(start),
-            first_id=int(ids[start]),
-            token=tgt.detach().cpu().clone(),
-            mask=m.cpu().clone(),
-            update=token_lp[0].detach().cpu().clone(),
-            old=old_lp[0].detach().cpu().clone(),
-            rollout=rlp[0].detach().cpu().clone(),
-        )
+        self.rows[r] = {
+            "r": r,
+            "start": int(start),
+            "first_id": int(ids[start]),
+            "token": tgt.detach().cpu().clone(),
+            "mask": m.cpu().clone(),
+            "update": token_lp[0].detach().cpu().clone(),
+            "old": old_lp[0].detach().cpu().clone(),
+            "rollout": rlp[0].detach().cpu().clone(),
+        }
 
     def finish(self, success, grad_norm):
         assert len(self.rows) == len(self.t["input_ids"])
@@ -79,18 +85,18 @@ class Observer:
         assert not out.exists()
         after = self.p.detach().cpu()
         change = (self.before.float() - after.float()).abs()
-        payload = dict(
-            step=self.step,
-            rank=self.rank,
-            temperature=self.temperature,
-            packs=list(packs),
-            grad_norm=float(grad_norm),
-            success=bool(success),
-            param=self.name,
-            changed=int(change.count_nonzero()),
-            max_change=float(change.max()),
-            rows=[self.rows[k] for k in sorted(self.rows)],
-        )
+        payload = {
+            "step": self.step,
+            "rank": self.rank,
+            "temperature": self.temperature,
+            "packs": list(packs),
+            "grad_norm": float(grad_norm),
+            "success": bool(success),
+            "param": self.name,
+            "changed": int(change.count_nonzero()),
+            "max_change": float(change.max()),
+            "rows": [self.rows[k] for k in sorted(self.rows)],
+        }
         torch.save(payload, out.with_suffix(".partial"))
         os.replace(out.with_suffix(".partial"), out)
         packs.clear()

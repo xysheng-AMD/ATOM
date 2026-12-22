@@ -21,6 +21,7 @@ Lines:
          REPORT ONLY, no class from it (READ §1 table, §4); says so when it and E_cal fall on opposite sides of 0.26
   VERDICT  COLLAPSE_100 | PARTIAL_100 | NO_COLLAPSE_100 (+ calibrated / inferred) | UNREADABLE(<why>)
 """
+
 import hashlib
 import importlib.util
 import statistics as st
@@ -33,14 +34,18 @@ spec = importlib.util.spec_from_file_location("cmpc", CMPC)
 cmpc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cmpc)
 
-LINE_COL, LINE_NO, BAND = 0.26, 0.33, 0.03  # collapse / no-collapse lines of the F rule; within ±0.03 of a line -> "inferred"
+LINE_COL, LINE_NO, BAND = (
+    0.26,
+    0.33,
+    0.03,
+)  # collapse / no-collapse lines of the F rule; within ±0.03 of a line -> "inferred"
 K3_COL, K3_NO, SLOPE_NO = 0.1, 0.05, -0.0025
 CAL_STEPS = (101, 102)
 P_TM = 0.271817  # rep_tm.py report data/collapse/FPLAIN1.log fplain FPLAIN1: CLASS FPLAIN1 PARTIAL_100 proxyE91-100=0.271817
 FR, EN, K3 = "mismatch/frac_abs_gt_0.1", "actor/entropy", "mismatch/k3_kl"
 
 
-CMPC_SHA = "f090264d543f5c915b7a39d6bb87a5bea086771213cf8d356a9f6cd289d8e4a2"  # this repository's cmpc.py (the pinned judge with paths / comments adapted)
+CMPC_SHA = "443bfa4f1919ecfeab57138b56b05d813652d413c60aba03aebcddd860ead972"  # this repository's cmpc.py (the pinned judge with paths / comments adapted, then black and lint fixes)
 
 
 def pinned_sha():
@@ -79,7 +84,9 @@ def classify(E, sl, k3):
 def main(fy, fc):
     sha = hashlib.sha256(CMPC.read_bytes()).hexdigest()
     pin = pinned_sha()
-    print(f"REP cmpc.py sha256={sha[:16]} pinned={str(pin)[:16]} {'match' if sha == pin else 'MISMATCH'}; PA={cmpc.PA:.6f} PB={cmpc.PB:.6f}")
+    print(
+        f"REP cmpc.py sha256={sha[:16]} pinned={str(pin)[:16]} {'match' if sha == pin else 'MISMATCH'}; PA={cmpc.PA:.6f} PB={cmpc.PB:.6f}"
+    )
     why = []
     Y = cmpc.parse(Path(fy).read_text()) if Path(fy).is_file() else None
     raw = Path(fc).read_text() if Path(fc).is_file() else ""
@@ -93,10 +100,14 @@ def main(fy, fc):
         else:
             py, k3m = st.mean(pr), st.median(k3)
         sl = slope([(s, proxy(val(Y, s, FR))) for s in range(81, 101)])
-        print(f"FPLAIN P_proxy91-100={f4(py)} slope81-100={f4(sl)} k3med91-100={f4(k3m)} proxy100={f4(proxy(val(Y, 100, FR)))} "
-              f"segments={[s['name'] + ' ' + s['exit'] for s in Y['segs']]}")
+        print(
+            f"FPLAIN P_proxy91-100={f4(py)} slope81-100={f4(sl)} k3med91-100={f4(k3m)} proxy100={f4(proxy(val(Y, 100, FR)))} "
+            f"segments={[s['name'] + ' ' + s['exit'] for s in Y['segs']]}"
+        )
         pchk = py is not None and f"{py:.6f}" == f"{P_TM:.6f}"
-        print(f"PCHK P_proxy91-100={'-' if py is None else f'{py:.6f}'} vs rep_tm FPLAIN1 {P_TM:.6f} {'match' if pchk else 'MISMATCH'}")
+        print(
+            f"PCHK P_proxy91-100={'-' if py is None else f'{py:.6f}'} vs rep_tm FPLAIN1 {P_TM:.6f} {'match' if pchk else 'MISMATCH'}"
+        )
         if not pchk:
             why.append(f"P_fp != {P_TM:.6f} of rep_tm FPLAIN1")
     else:
@@ -112,9 +123,13 @@ def main(fy, fc):
             r = None if e is None or f is None else e - proxy(f)
             if s in CAL_STEPS and r is not None:
                 res[s] = r
-            parts.append(f"s{s}: entropy={f4(e)} frac={f4(f)} proxy={f4(proxy(f))} resid={f4(r)}")
+            parts.append(
+                f"s{s}: entropy={f4(e)} frac={f4(f)} proxy={f4(proxy(f))} resid={f4(r)}"
+            )
         e101 = val(C, 101, EN)
-        resume = next((ln for ln in raw.splitlines() if "Ray resume complete" in ln), "")
+        resume = next(
+            (ln for ln in raw.splitlines() if "Ray resume complete" in ln), ""
+        )
         lr = val(C, 101, "actor/lr")
         cf, kl = val(C, 101, "pg_clipfrac"), val(C, 101, "actor/ppo_kl")
         s100cfg = (cf is not None and cf > 0) or (kl is not None and kl != 0)
@@ -127,33 +142,63 @@ def main(fy, fc):
         if lr is None or abs(lr - 3e-5) > 1e-12:
             why.append(f"lr at 101 = {lr}")
         if not s100cfg:
-            why.append("step 101 pg_clipfrac = ppo_kl = 0 (F switch on, not the s100 config)")
+            why.append(
+                "step 101 pg_clipfrac = ppo_kl = 0 (F switch on, not the s100 config)"
+            )
         if res:
             B = st.mean(res.values())
             B1 = res.get(101)
-        print("CAL steps=" + ",".join(map(str, ks)) + " | " + " | ".join(parts)
-              + f" | B(101-102)={f4(B)} n={len(res)} B(101)={f4(B1)} E101_direct={f4(e101)}"
-              f" E_cal=P_fp+B={f4(None if py is None or B is None else py + B)} E_cal(101 only)={f4(None if py is None or B1 is None else py + B1)}"
-              f" ref:E101-P_fp={f4(None if py is None or e101 is None else e101 - py)} (contains the 91-100 -> 101 trend)"
-              f" | lr101={lr} pg_clipfrac101={cf} ppo_kl101={kl} resume=[{resume.strip()[-80:]}]"
-              f" segments={[s['name'] + ' ' + s['exit'] for s in C['segs']]} tracebacks={C['tb']}")
+        print(
+            "CAL steps="
+            + ",".join(map(str, ks))
+            + " | "
+            + " | ".join(parts)
+            + f" | B(101-102)={f4(B)} n={len(res)} B(101)={f4(B1)} E101_direct={f4(e101)}"
+            f" E_cal=P_fp+B={f4(None if py is None or B is None else py + B)} E_cal(101 only)={f4(None if py is None or B1 is None else py + B1)}"
+            f" ref:E101-P_fp={f4(None if py is None or e101 is None else e101 - py)} (contains the 91-100 -> 101 trend)"
+            f" | lr101={lr} pg_clipfrac101={cf} ppo_kl101={kl} resume=[{resume.strip()[-80:]}]"
+            f" segments={[s['name'] + ' ' + s['exit'] for s in C['segs']]} tracebacks={C['tb']}"
+        )
     else:
         why.append("calibration log missing or empty")
         print(f"CAL none ({fc} missing or empty: not run or not fetched)")
     if why or py is None or B is None:
-        print(f"VERDICT UNREADABLE({'; '.join(why) or 'no number'}) -> FPLAIN1 stays PARTIAL_100 (uncalibrated proxy)")
+        print(
+            f"VERDICT UNREADABLE({'; '.join(why) or 'no number'}) -> FPLAIN1 stays PARTIAL_100 (uncalibrated proxy)"
+        )
         return
     E = py + B
     et = None if e101 is None or sl is None else e101 + abs(sl) * 5.5
-    side = "-" if et is None else ("same side of 0.26 as E_cal" if (et <= LINE_COL) == (E <= LINE_COL) else "OPPOSITE side of 0.26 from E_cal (report only)")
-    print(f"CAL_TREND E_trend=E101+|slope81-100|*5.5={f4(et)} (|slope|={f4(None if sl is None else abs(sl))}) {side}; report only, no class (READ §1, §4)")
+    side = (
+        "-"
+        if et is None
+        else (
+            "same side of 0.26 as E_cal"
+            if (et <= LINE_COL) == (E <= LINE_COL)
+            else "OPPOSITE side of 0.26 from E_cal (report only)"
+        )
+    )
+    print(
+        f"CAL_TREND E_trend=E101+|slope81-100|*5.5={f4(et)} (|slope|={f4(None if sl is None else abs(sl))}) {side}; report only, no class (READ §1, §4)"
+    )
     cls = classify(E, sl, k3m)
-    near = abs(E - LINE_COL) <= BAND or abs(E - LINE_NO) <= BAND  # PLAN §5: within ±0.03 of either line -> inferred
+    near = (
+        abs(E - LINE_COL) <= BAND or abs(E - LINE_NO) <= BAND
+    )  # PLAN §5: within ±0.03 of either line -> inferred
     tag = "inferred" if near else "calibrated"
     extra = ""
-    if B1 is not None and len([s for s in CAL_STEPS if s in C["steps"]]) > 1 and classify(py + B1, sl, k3m) != cls:
-        tag, extra = "inferred", f"; step-101-only E_cal {f4(py + B1)} gives {classify(py + B1, sl, k3m)}"
-    print(f"VERDICT {cls} ({tag}) E_cal={f4(E)} line={LINE_COL} margin={f4(E - LINE_COL)} k3med={f4(k3m)} n_cal={len([s for s in CAL_STEPS if s in C['steps']])}{extra}")
+    if (
+        B1 is not None
+        and len([s for s in CAL_STEPS if s in C["steps"]]) > 1
+        and classify(py + B1, sl, k3m) != cls
+    ):
+        tag, extra = (
+            "inferred",
+            f"; step-101-only E_cal {f4(py + B1)} gives {classify(py + B1, sl, k3m)}",
+        )
+    print(
+        f"VERDICT {cls} ({tag}) E_cal={f4(E)} line={LINE_COL} margin={f4(E - LINE_COL)} k3med={f4(k3m)} n_cal={len([s for s in CAL_STEPS if s in C['steps']])}{extra}"
+    )
 
 
 if __name__ == "__main__":

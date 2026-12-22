@@ -2,12 +2,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-import torch
+# import order kept as in the measured runs (I001)
+import torch  # noqa: I001
 from types import SimpleNamespace
-from atom.model_ops.layernorm import rmsnorm2d_fwd_
+
+# import kept as in the measured runs (F401)
+from atom.model_ops.layernorm import rmsnorm2d_fwd_  # noqa: F401
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atomrl.models.deepseek_v41.model import Block
-from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
+
+# import kept as in the measured runs (F401)
+from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding  # noqa: F401
 from atom.model_ops.deepseek_v41.compressor import compress_batch
 from atom.model_ops.v4_kernels.compress_plan import CompressPlan
 from atom.model_ops.deepseek_v41.index_write import write_index_rows
@@ -19,7 +24,9 @@ from atom.model_ops.attentions.pool_layout.v4_pool_fields import (
 )
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import INDEX_FP8_SCALE_FMT
 from atom.model_ops.deepseek_v41.candidate_table import bind_candidates
-from atom.model_ops.blockscale import native_quant_linear, quantize_fp8
+
+# import kept as in the measured runs (F401)
+from atom.model_ops.blockscale import native_quant_linear, quantize_fp8  # noqa: F401
 from atom.model_ops.lora import dequantize_mxfp8
 from atomrl.models.deepseek_v41.model import rotate
 from atomrl.kl_window import rotate_vjp
@@ -148,7 +155,8 @@ def train_shared(m, x, packed):
     for j, (up, down) in enumerate(packed):
 
         def part(t):
-            return t.chunk(4)[j]
+            # the closure runs within this iteration (B023)
+            return t.chunk(4)[j]  # noqa: B023
 
         gate_b = torch.block_diag(part(a.lora_B.weight), part(b.lora_B.weight))
         real = torch.cat((part(m.w1.weight), part(m.w3.weight)))
@@ -172,7 +180,10 @@ def pooled(x, w, r, table, one):
     comp = SimpleNamespace(
         ratio=1,
         ape=torch.zeros((1, 512), device=dev, dtype=torch.float32),
-        norm=SimpleNamespace(weight=r.float().contiguous(), eps=cfg.norm_eps),
+        # cfg is set on this module by stage_packed.py (F821)
+        norm=SimpleNamespace(
+            weight=r.float().contiguous(), eps=cfg.norm_eps  # noqa: F821
+        ),
     )
     pages = torch.full(
         ((n + 15) // 16, 16, 512), float("nan"), device=dev, dtype=x.dtype
@@ -223,7 +234,8 @@ def reindex(h, z, idx, table, plane, blocks, one):
     rows = len(h)
     dev = h.device
     pos = torch.arange(rows, device=dev, dtype=torch.long)
-    tile = cfg.candidate_block_size
+    # cfg is set on this module by stage_packed.py (F821)
+    tile = cfg.candidate_block_size  # noqa: F821
     bt = torch.arange(len(plane), device=dev, dtype=torch.int32)[None]
     width = 1 if one else rows
 
@@ -231,8 +243,10 @@ def reindex(h, z, idx, table, plane, blocks, one):
         q, s, _ = fused_dual_rmsnorm_mxfp8_quant(
             *b.split((1280, 512), -1),
             *idx.norm,
-            cfg.norm_eps,
-            eps_k=cfg.norm_eps,
+            # cfg is set on this module by stage_packed.py (F821)
+            cfg.norm_eps,  # noqa: F821
+            # cfg is set on this module by stage_packed.py (F821)
+            eps_k=cfg.norm_eps,  # noqa: F821
             amax_floor=AMAX_FLOOR_VALUE,
         )
         query = table(gemm(q, s, idx.qb).view(1, -1, 32, 128), p)[0]
@@ -248,7 +262,8 @@ def reindex(h, z, idx, table, plane, blocks, one):
             bt,
             visible,
             candidates=bound,
-            topk=cfg.index_topk,
+            # cfg is set on this module by stage_packed.py (F821)
+            topk=cfg.index_topk,  # noqa: F821
             weights_scale=128**-0.5 * 32**-0.5,
             block_size=tile,
         )
@@ -350,8 +365,10 @@ def paged(q, k, w, ratio, cfg):
 
 def valid(rows, n):
     vis = torch.arange(1, n + 1, device=rows.device)
-    assert rows.shape == (n, cfg.index_topk)
-    lengths = ((rows >= 0).sum(1) == vis.clamp_max(cfg.index_topk)).all()
+    # cfg is set on this module by stage_packed.py (F821)
+    assert rows.shape == (n, cfg.index_topk)  # noqa: F821
+    # cfg is set on this module by stage_packed.py (F821)
+    lengths = ((rows >= 0).sum(1) == vis.clamp_max(cfg.index_topk)).all()  # noqa: F821
     in_range = ((rows >= -1) & (rows < vis[:, None])).all()
     ordered = ((rows[:, 1:] < 0) | (rows[:, 1:] > rows[:, :-1])).all()
     assert lengths & in_range & ordered

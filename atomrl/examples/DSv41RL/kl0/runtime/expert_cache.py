@@ -4,7 +4,8 @@
 
 """Keep immutable packed local expert bytes between microbatches. Drop them before rollout."""
 
-from weakref import WeakSet
+# import order kept as in the measured runs (I001)
+from weakref import WeakSet  # noqa: I001
 import torch
 from frozen.load import _Experts
 
@@ -54,7 +55,7 @@ class Reload:
 
 
 def memory(phase):
-    free, total = torch.cuda.mem_get_info()
+    free, _total = torch.cuda.mem_get_info()
     print(
         "KL_MEMORY",
         phase,

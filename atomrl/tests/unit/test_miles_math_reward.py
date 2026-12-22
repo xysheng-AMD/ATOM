@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("sympy")
 pytest.importorskip("pylatexenc")
 
-from atomrl.rewards.math_verify_reward import score_math_responses  # noqa: E402
+from atomrl.rewards.math_verify_reward import score_math_responses
 
 MILES = SimpleNamespace(scorer="miles_math")
 

@@ -4,7 +4,8 @@
 
 """Frozen layer-0 EP8 dispatch. Preserve slot order through two all-to-all exchanges."""
 
-import torch
+# import order kept as in the measured runs (I001)
+import torch  # noqa: I001
 import torch.distributed as dist
 from frozen.slots import fused_moe_deterministic as per_slot, moe_kernels
 
@@ -79,15 +80,15 @@ def return_slots(model, data, group=None):
     z = x.new_full((*i.shape, x.shape[-1]), float("nan"))
     z[rows[tr], ti] = returned
     assert torch.isfinite(z).all()
-    return z, dict(
-        sent=len(rows),
-        received=len(a),
-        sent_slots=len(valid),
-        returned_slots=len(returned),
-        dispatch_bytes=len(rows)
+    return z, {
+        "sent": len(rows),
+        "received": len(a),
+        "sent_slots": len(valid),
+        "returned_slots": len(returned),
+        "dispatch_bytes": len(rows)
         * (x.shape[-1] * x.element_size() + 6 * (v.element_size() + i.element_size())),
-        return_bytes=returned.numel() * returned.element_size(),
-    )
+        "return_bytes": returned.numel() * returned.element_size(),
+    }
 
 
 def group_slots(z, i):

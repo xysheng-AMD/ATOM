@@ -6,7 +6,8 @@
 All ROCm kernels use the same BF16 paths as the ATOM TP4 implementation.
 """
 
-import torch
+# import order kept as in the measured runs (I001)
+import torch  # noqa: I001
 import os as _os
 
 _C36 = frozenset(_os.environ.get("KL_C36", "c3,c4,c5").replace(" ", "").split(","))

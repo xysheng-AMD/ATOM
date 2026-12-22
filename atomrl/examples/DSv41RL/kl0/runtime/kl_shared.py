@@ -4,11 +4,16 @@
 
 """Replicate the four native FP8 shared-expert partitions on frozen layer 0."""
 
-from pathlib import Path
+# import kept as in the measured runs; import order kept as in the measured runs (F401, I001)
+from pathlib import Path  # noqa: F401, I001
 import torch
-from safetensors import safe_open
+
+# import kept as in the measured runs (F401)
+from safetensors import safe_open  # noqa: F401
 from aiter.ops.shuffle import shuffle_weight
-from atom.model_ops.blockscale import native_quant_linear, quantize_fp8
+
+# import kept as in the measured runs (F401)
+from atom.model_ops.blockscale import native_quant_linear, quantize_fp8  # noqa: F401
 from atom.models.deepseek_v4 import (
     Expert,
     silu_and_mul_mxfp8_available,

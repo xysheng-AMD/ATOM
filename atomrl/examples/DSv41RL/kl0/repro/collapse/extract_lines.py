@@ -9,13 +9,28 @@ Traceback / ERROR lines; the timestamp / level prefix is dropped.
   python3 -I extract_lines.py [--key <callbacks key>]... [--trace] <log> <segment name> [<segment name> ...] > <name>.log
 Each '## SEGMENT' header of the input, in order, is renamed to the next name given (one name and no header: one is added).
 --key adds a callbacks key after the default ones (the uninterrupted controls keep timing_s/gen for rep_tm.py's TIME
-line); --trace keeps the '## TRACE <segment> <n> files' lines (renamed like the segment headers) that rep_tm.py prints."""
+line); --trace keeps the '## TRACE <segment> <n> files' lines (renamed like the segment headers) that rep_tm.py prints.
+"""
+
 import re
 import sys
 
-KEYS = ("step", "actor/entropy", "actor/grad_norm", "actor/lr", "actor/ppo_kl", "pg_clipfrac", "mismatch/frac_abs_gt_0.1",
-        "mismatch/k3_kl", "prompt_length/mean", "prompt_length/max", "prompt_length/min",
-        "response_length/accuracy_unclipped", "reward/accuracy", "rollout_corr/rollout_is_mean")  # output order
+KEYS = (
+    "step",
+    "actor/entropy",
+    "actor/grad_norm",
+    "actor/lr",
+    "actor/ppo_kl",
+    "pg_clipfrac",
+    "mismatch/frac_abs_gt_0.1",
+    "mismatch/k3_kl",
+    "prompt_length/mean",
+    "prompt_length/max",
+    "prompt_length/min",
+    "response_length/accuracy_unclipped",
+    "reward/accuracy",
+    "rollout_corr/rollout_is_mean",
+)  # output order
 PREFIX = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:[.,]\d+)? \[[A-Z]+\] ")
 
 
@@ -24,7 +39,8 @@ def main(path, names, extra=(), trace=False):
     keys = KEYS + tuple(extra)
     cur = names[0] if names else "?"
     out = []
-    lines = open(path, errors="replace").read().splitlines()
+    # one-shot open, closed as the expression ends (SIM115)
+    lines = open(path, errors="replace").read().splitlines()  # noqa: SIM115
     if not any(ln.startswith("## SEGMENT ") for ln in lines):
         out.append(f"## SEGMENT {names.pop(0)} exit=none")
     for ln in lines:
@@ -40,17 +56,15 @@ def main(path, names, extra=(), trace=False):
         s = PREFIX.sub("", ln)
         if "trainer.callbacks: step=" in s:
             head = s[: s.index("step=")]
-            kv = dict(t.split("=", 1) for t in s[len(head):].split() if "=" in t)
+            kv = dict(t.split("=", 1) for t in s[len(head) :].split() if "=" in t)
             if "actor/entropy" not in kv and "entropy" in kv:
                 kv["actor/entropy"] = kv["entropy"]
             out.append(head + " ".join(f"{k}={kv[k]}" for k in keys if k in kv))
         elif "[eval] step=" in s and " acc=" in s:
             out.append(s)
         elif "response positions are exactly 0.0" in s:
-            out.append(s[s.index("rollout_log_probs:"):])
-        elif "Ray resume complete" in s:
-            out.append(s)
-        elif "Traceback" in s or "] ERROR" in ln:
+            out.append(s[s.index("rollout_log_probs:") :])
+        elif "Ray resume complete" in s or "Traceback" in s or "] ERROR" in ln:
             out.append(s)
     print("\n".join(out))
 

@@ -35,28 +35,36 @@ def selfcheck(d, outf):
     for c in range(8):
         cd = os.path.join(d, f"c{c}")
         rc = (
-            open(os.path.join(cd, "rc")).read().strip()
+            # one-shot open, closed as the expression ends (SIM115)
+            open(os.path.join(cd, "rc")).read().strip()  # noqa: SIM115
             if os.path.exists(os.path.join(cd, "rc"))
             else "missing"
         )
         drv = (
-            open(os.path.join(cd, "driver.log"), errors="replace").read()
+            # one-shot open, closed as the expression ends (SIM115)
+            open(  # noqa: SIM115
+                os.path.join(cd, "driver.log"), errors="replace"
+            ).read()
             if os.path.exists(os.path.join(cd, "driver.log"))
             else ""
         )
         if rc != "rc=0" or "SELF74_MAP_DONE" not in drv:
             bad.append(f"c{c}: {rc} map_done={'SELF74_MAP_DONE' in drv}")
             continue
-        rows = json.load(open(os.path.join(cd, "rows.json")))
+        # one-shot open, closed as the expression ends (SIM115)
+        rows = json.load(open(os.path.join(cd, "rows.json")))  # noqa: SIM115
         fps.append(
             json.dumps(
-                json.load(open(os.path.join(cd, "fp.json")))["fp"], sort_keys=True
+                # one-shot open, closed as the expression ends (SIM115)
+                json.load(open(os.path.join(cd, "fp.json")))["fp"],  # noqa: SIM115
+                sort_keys=True,
             )
         )
         sol = {}
         nlines = 0
         for f in glob.glob(os.path.join(cd, "hipblaslt-*.log")):
-            for line in open(f, errors="replace"):
+            # one-shot open, closed as the expression ends (SIM115)
+            for line in open(f, errors="replace"):  # noqa: SIM115
                 m = LINE.search(line)
                 if not m:
                     continue
@@ -89,14 +97,14 @@ def selfcheck(d, outf):
             bad.append(f"c{c}: {len(multi)} (fan, n) with two solutions: {multi[:5]}")
         for key, v in sol.items():
             sol_all.setdefault(key, set()).update(v)
-        per[c] = dict(
-            lines=nlines,
-            rows=len(ran),
-            thread_rows=len(rows["thread"]),
-            x_fan1=len(xs["fan1"]),
-            x_fan3=len(xs["fan3"]),
-            solutions=len({s for v in sol.values() for s in v}),
-        )
+        per[c] = {
+            "lines": nlines,
+            "rows": len(ran),
+            "thread_rows": len(rows["thread"]),
+            "x_fan1": len(xs["fan1"]),
+            "x_fan3": len(xs["fan3"]),
+            "solutions": len({s for v in sol.values() for s in v}),
+        }
     cross = sorted(
         f"{fan}:{n}:{sorted(v)}" for (fan, n), v in sol_all.items() if len(v) > 1
     )
@@ -115,18 +123,21 @@ def selfcheck(d, outf):
     elif not json.loads(fps[0]).get("files"):
         bad.append("fingerprint lists no hipBLASLt / BLAS library file")
     verdict = "SELF74_OK" if not bad else "SELF74_FAIL"
-    rec = dict(
-        verdict=verdict,
-        bad=bad,
-        fp=json.loads(fps[0]) if fps else None,
-        per_card=per,
-        x_rows={
+    rec = {
+        "verdict": verdict,
+        "bad": bad,
+        "fp": json.loads(fps[0]) if fps else None,
+        "per_card": per,
+        "x_rows": {
             fan: sorted(n for (f2, n), v in sol_all.items() if f2 == fan and X in v)
             for fan in HZ
         },
-        solutions=len({s for v in sol_all.values() for s in v}),
+        "solutions": len({s for v in sol_all.values() for s in v}),
+    }
+    # one-shot open, closed as the expression ends (SIM115)
+    json.dump(
+        rec, open(outf + ".partial", "w"), sort_keys=True, indent=1  # noqa: SIM115
     )
-    json.dump(rec, open(outf + ".partial", "w"), sort_keys=True, indent=1)
     os.replace(outf + ".partial", outf)
     print(f"SELF74 per_card {json.dumps(per, sort_keys=True)}")
     print(

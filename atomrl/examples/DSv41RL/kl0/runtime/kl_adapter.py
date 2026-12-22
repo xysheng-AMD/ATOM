@@ -7,14 +7,16 @@ Weight gradients are for the unfused, rank-32 LoRA parameters. A packed pair
 is built with cat/block_diag in the autograd graph and mapped back through it.
 """
 
-import torch
+# import order kept as in the measured runs (I001)
+import torch  # noqa: I001
 import triton
 import os as _os
 
 _C36 = frozenset(_os.environ.get("KL_C36", "c3,c4,c5").replace(" ", "").split(","))
 C3 = "c3" in _C36
 C4 = "c4" in _C36
-from atom.model_ops.lora import dequantize_mxfp8
+# import order kept as in the measured runs (I001)
+from atom.model_ops.lora import dequantize_mxfp8  # noqa: I001
 from atom.model_ops.lora_kernels import lora_apply, _shrink_kernel, _splits, _BLOCK_K
 from atom.model_ops.blockscale import native_quant_linear, quantize_fp8
 from aiter.ops.triton.quant.fused_mxfp8_quant import fused_dual_rmsnorm_mxfp8_quant

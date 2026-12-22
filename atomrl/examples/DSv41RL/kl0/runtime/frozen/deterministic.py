@@ -33,8 +33,8 @@ import os
 
 import torch
 
-
-from atom.utils import envs
+# import kept as in the measured runs (F401)
+from atom.utils import envs  # noqa: F401
 
 try:
     import triton
@@ -388,7 +388,8 @@ def fused_moe_with_adapters(
         scale = experts.lora_scale
         rank = experts.lora_gate_up_A.weight.shape[0]
         if deterministic >= 2:
-            t = bf16_mm(x, experts.lora_gate_up_A.weight) * scale
+            # unreachable: adapters is asserted False above (F821)
+            t = bf16_mm(x, experts.lora_gate_up_A.weight) * scale  # noqa: F821
         else:
             t = (x @ experts.lora_gate_up_A.weight.t()) * scale
         u = torch.zeros(tokens, topk, rank, dtype=torch.float32, device=x.device)
@@ -474,7 +475,8 @@ def fused_moe_with_adapters(
         return out
     routes = u.sum(1).to(out.dtype)
     if deterministic >= 2:
-        out.add_(bf16_mm(routes, experts.lora_down_B.weight), alpha=scale)
+        # unreachable: adapters is asserted False above (F821)
+        out.add_(bf16_mm(routes, experts.lora_down_B.weight), alpha=scale)  # noqa: F821
     else:
         out.addmm_(routes, experts.lora_down_B.weight.t(), alpha=scale)
     return out

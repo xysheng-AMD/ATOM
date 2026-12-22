@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+# Vendored unchanged below (see the next lines): exempt from lint and formatting.
+# ruff: noqa
+# fmt: off
 #
 # Modified by Advanced Micro Devices, Inc.: copied unchanged below this header.
 # Source: https://github.com/radixark/miles/blob/df0e677f6dd51fa551d48d37860812ece904cd8f/miles/rollout/rm_hub/math_utils.py

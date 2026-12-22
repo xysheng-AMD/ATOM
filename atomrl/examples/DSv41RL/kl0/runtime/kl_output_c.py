@@ -4,7 +4,8 @@
 
 """Output projection for the frozen, uncompressed DSv4.1 layer 0 only."""
 
-import json
+# import order kept as in the measured runs (I001)
+import json  # noqa: I001
 from pathlib import Path
 import torch
 from safetensors import safe_open

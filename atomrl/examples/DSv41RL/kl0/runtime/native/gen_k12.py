@@ -19,14 +19,16 @@ import hashlib
 import sys
 
 src, out = sys.argv[1], sys.argv[2]
-text = open(src).read()
+# one-shot open, closed as the expression ends (SIM115)
+text = open(src).read()  # noqa: SIM115
 EXPECT = "107c37f11f3c564423538e11015816af792413a2a5f30a693a24c930deac0b49"
 assert (
     hashlib.sha256(text.encode()).hexdigest() == EXPECT
 ), "mega_mhc.cu is not the image's 261209b copy"
 
 cut = text.index("void check_tensor(const aiter_tensor_t& t,")
-open(f"{out}/mega_mhc_device.inc", "w").write(
+# one-shot open, closed as the expression ends (SIM115)
+open(f"{out}/mega_mhc_device.inc", "w").write(  # noqa: SIM115
     "// Lines 1..check_tensor of aiter csrc/kernels/mega_mhc.cu (sha256 "
     + EXPECT
     + "), verbatim.\n"
@@ -55,8 +57,10 @@ body = (
     + "    // k12: finish_last_split removed; k12_k2_kernel finishes from the partials.\n"
     + body[f1:]
 )
-open(f"{out}/k12_k1.inc", "w").write(body)
-open(f"{out}/k12_k1.diff", "w").writelines(
+# one-shot open, closed as the expression ends (SIM115)
+open(f"{out}/k12_k1.inc", "w").write(body)  # noqa: SIM115
+# one-shot open, closed as the expression ends (SIM115)
+open(f"{out}/k12_k1.diff", "w").writelines(  # noqa: SIM115
     difflib.unified_diff(
         orig.splitlines(True),
         body.splitlines(True),

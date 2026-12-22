@@ -42,7 +42,8 @@ Mode: KL_SLOT34_STREAMS = number of side streams (0 = launch reduction only, eve
 current stream). Experts are queued largest first onto the least loaded stream (LPT); this only
 decides where a product runs, not what it computes.
 """
-import os
+# import order kept as in the measured runs (I001)
+import os  # noqa: I001
 from concurrent.futures import ThreadPoolExecutor
 import torch
 from ordered_sum import restore
@@ -301,9 +302,12 @@ def backward(ctx, grad, streams=None):
     fan = _Fan(go.device, n_side)
 
     def f1(j, pos):
-        torch.mm(go[pos], w2[j].bfloat16(), out=main[pos])
-        torch.mm(dr[pos], wide_c[j], out=extra[pos])
-        torch.mm(weighted[pos].T, wide[pos], out=dc_f[j])
+        # backward()'s local, deleted only after this closure ran (F821)
+        torch.mm(go[pos], w2[j].bfloat16(), out=main[pos])  # noqa: F821
+        # backward()'s local, deleted only after this closure ran (F821)
+        torch.mm(dr[pos], wide_c[j], out=extra[pos])  # noqa: F821
+        # backward()'s local, deleted only after this closure ran (F821)
+        torch.mm(weighted[pos].T, wide[pos], out=dc_f[j])  # noqa: F821
 
     try:
         if fan.side:
@@ -326,7 +330,12 @@ def backward(ctx, grad, streams=None):
         if fan.side:
             _issue_c(fan, plan, "fan_sum", None, dot, sums)
         else:
-            _issue(fan, plan, lambda j, pos: torch.sum(dot[pos], -1, out=sums[pos]))
+            # backward()'s local, deleted only after this closure ran (F821)
+            _issue(
+                fan,
+                plan,
+                lambda j, pos: torch.sum(dot[pos], -1, out=sums[pos]),  # noqa: F821
+            )
     finally:
         fan.join()
         _post(fan)
@@ -345,9 +354,12 @@ def backward(ctx, grad, streams=None):
     fan = _Fan(dz.device, n_side)
 
     def f3(j, pos):
-        torch.mm(dz[pos].T, left[pos], out=db_f[j])
-        torch.mm(dz[pos], wide_b[j], out=ordered_dt[pos])
-        torch.mm(packed[pos], w13[j].bfloat16(), out=ordered_dx[pos])
+        # backward()'s local, deleted only after this closure ran (F821)
+        torch.mm(dz[pos].T, left[pos], out=db_f[j])  # noqa: F821
+        # backward()'s local, deleted only after this closure ran (F821)
+        torch.mm(dz[pos], wide_b[j], out=ordered_dt[pos])  # noqa: F821
+        # backward()'s local, deleted only after this closure ran (F821)
+        torch.mm(packed[pos], w13[j].bfloat16(), out=ordered_dx[pos])  # noqa: F821
 
     try:
         if fan.side:

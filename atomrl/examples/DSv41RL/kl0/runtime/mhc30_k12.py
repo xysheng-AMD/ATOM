@@ -8,7 +8,8 @@ split-8 K1 (byte-equal to aiter's generic split 8, checked byte for byte). Same 
 value as aiter's mega_mhc. With KL_MHC_K12_LOG=<dir>, each process logs its first call per
 (T, output, post, eager/graph) and the totals at exit to <dir>/mhc30-k12-<pid>.log."""
 
-import atexit
+# import order kept as in the measured runs (I001)
+import atexit  # noqa: I001
 import json
 import os
 import time

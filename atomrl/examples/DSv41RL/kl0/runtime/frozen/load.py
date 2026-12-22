@@ -67,13 +67,15 @@ def _expert_weights(get, layer: int, experts) -> tuple:
 
 
 def install(model_dir: str) -> None:
-    from safetensors import safe_open
+    # import order kept as in the measured runs (I001)
+    from safetensors import safe_open  # noqa: I001
 
     from atomrl.models.deepseek_v41 import megatron_moe, ops
 
-    wmap = json.load(open(os.path.join(model_dir, "model.safetensors.index.json")))[
-        "weight_map"
-    ]
+    # one-shot open, closed as the expression ends (SIM115)
+    wmap = json.load(
+        open(os.path.join(model_dir, "model.safetensors.index.json"))  # noqa: SIM115
+    )["weight_map"]
 
     def get(name):
         with safe_open(os.path.join(model_dir, wmap[name]), "pt", device="cpu") as f:
@@ -87,9 +89,11 @@ def install(model_dir: str) -> None:
             ops._FORWARD_ONLY and not torch.is_grad_enabled()
         ):
             return plain(self, x, routes)
-        from aiter.ops.flydsl.moe_common import (
-            GateMode,
-        )  # noqa: F401  (aiter's FlyDSL MoE present)
+        # import order kept as in the measured runs (I001)
+        from aiter.ops.flydsl.moe_common import (  # noqa: I001
+            # import kept as in the measured runs (F401)
+            GateMode,  # noqa: F401
+        )
         from atom.model_ops.routed_expert_lora import fused_moe_deterministic
         from megatron.core import parallel_state as mpu
 

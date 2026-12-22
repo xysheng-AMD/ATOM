@@ -4,7 +4,8 @@
 
 """Independent training-side Engram computation with the frozen release projection."""
 
-from pathlib import Path
+# import order kept as in the measured runs (I001)
+from pathlib import Path  # noqa: I001
 import json, torch
 from safetensors import safe_open
 from aiter.ops.shuffle import shuffle_weight

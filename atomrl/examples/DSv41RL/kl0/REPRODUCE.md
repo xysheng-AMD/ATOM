@@ -64,11 +64,13 @@ python3 -I collapse/ref_bands.py
 `cmp100.py`, `cmpc.py`, `cal_f2.py`, `cal_fplain.py`, `rep_tf.py`, `rep_tf3.py` and `rep_tm.py` are the scripts the
 reported runs were judged with, pinned before the runs. Their logic is unchanged; only paths, run names, the self-tests'
 synthetic run names and comments / docstrings (references to internal notes removed) changed, and one report-only label in
-`cmp25.py`. `rep_tm.py` leaves out the pinned judge's first-3-steps switch gate (a launch-time check) and its self-test
+`cmp25.py`; for the repository's lint gate they were then formatted with black and given ruff's behaviour-preserving
+fixes (`dict()` calls as literals, imports sorted, unused imports dropped) and `# noqa` notes, with every number
+below unchanged (only the printed `cmpc.py` SHA-256 is new). `rep_tm.py` leaves out the pinned judge's first-3-steps switch gate (a launch-time check) and its self-test
 (which needs reference runs and per-step keys not committed); its config-load gate reads `data/collapse/cfgcheck-tm.out`,
 an excerpt of the check's output, and `judge` takes any machine label after `@` (used only to say whether two arms ran on
 the same machine).
-`cal_f2.py` checks the SHA-256 of the committed `cmpc.py` it imports. The four summary scripts, `f_delay.py` and
+`cal_f2.py` and `cal_fplain.py` check the SHA-256 of the committed `cmpc.py` they import. The four summary scripts, `f_delay.py` and
 `extract_lines.py` are new and read only the records in `repro/data/`.
 
 ## Runs
