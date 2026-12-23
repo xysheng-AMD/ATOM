@@ -359,6 +359,11 @@ class HeadLogits:
     def device(self) -> torch.device:
         return self.hidden.device
 
+    @property
+    def dtype(self) -> torch.dtype:
+        """What the log-probs and entropies of these logits come out in."""
+        return torch.float32
+
     def __getitem__(self, rows) -> HeadLogits:
         if not isinstance(rows, slice):
             raise TypeError("HeadLogits slices positions only")

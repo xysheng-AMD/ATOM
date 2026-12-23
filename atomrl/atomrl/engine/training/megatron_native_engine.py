@@ -1729,8 +1729,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
         return self._max_tokens_per_gpu if self._max_tokens_per_gpu > 0 else 21504
 
     def _build_microbatches(self, seqs, rows, log_probs: bool = False):
-        """Group valid rows into packed bins (one bin == one pipeline microbatch)."""
-        if self._dynamic_batch:
+        """Group valid rows into packed bins (one bin == one pipeline microbatch). Where a CP
+        rank's tokens are a span of one sequence (the contiguous layout), a bin is a row.
+        """
+        one_row = self._cp > 1 and self._caps.packed_stream_is_single_sequence
+        if self._dynamic_batch and not one_row:
             budget = self._microbatch_budget(log_probs)
             # The budget is per GPU, hence CP uses the padded LOCAL token count.
             lengths = [self._cp_local_length(L) for (_, _, L) in rows]
@@ -2046,8 +2049,6 @@ class MegatronNativeEngine(MegatronBaseEngine):
         for a family whose last stage returns its final hidden states
         (``ModelSpec.output_head``) the ``HeadLogits`` that stand for them."""
         if self._spec is not None and self._spec.output_head is not None:
-            if self._cp > 1:
-                raise NotImplementedError("output_head with context parallelism")
             bf16 = bool(self.engine_config.get("dsv41_bf16_gemm", False))
             return HeadLogits(
                 out.reshape(-1, out.shape[-1]),
@@ -2121,7 +2122,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
             spans.append((global_start, global_end))
 
         if logits_parts:
-            logits_cat = torch.cat(logits_parts, dim=0)
+            # a contiguous split has one part, which may be a HeadLogits
+            logits_cat = (
+                logits_parts[0]
+                if len(logits_parts) == 1
+                else torch.cat(logits_parts, dim=0)
+            )
             targets_cat = torch.cat(target_parts, dim=0)
             if training:
                 local_lp, _ = self._token_logprob_train(logits_cat, targets_cat)

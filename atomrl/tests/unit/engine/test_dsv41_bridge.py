@@ -58,7 +58,7 @@ def test_v41_builds_its_own_model_and_batches_a_microbatch_by_padding():
     assert spec.caps.packed_stream_is_single_sequence is True
     assert spec.caps.requires_pipeline_forward is True
     assert spec.caps.replays_routes_in_forward is True
-    assert spec.build_layer_spec is None and spec.sequence_alignment is None
+    assert spec.build_layer_spec is None
 
 
 def test_the_engine_applies_language_config_and_build_model():
@@ -86,10 +86,17 @@ def test_the_config_builder_takes_every_keyword_the_engine_passes():
         assert [kw.arg for kw in call.keywords if kw.arg not in params] == []
 
 
-@pytest.mark.parametrize("parallel", [{"tp": 2}, {"cp": 2}, {"etp": 2}])
-def test_only_expert_and_pipeline_parallelism(parallel):
+@pytest.mark.parametrize(
+    "parallel, why",
+    [
+        ({"tp": 2}, "replicates its non-expert weights"),
+        ({"etp": 2}, "replicates its non-expert weights"),
+        ({"cp": 2, "pp": 2}, "at PP=1 only"),
+    ],
+)
+def test_no_tensor_parallelism_and_no_context_with_pipeline_parallelism(parallel, why):
     sizes = {"tp": 1, "pp": 1, "cp": 1, "ep": 8, "etp": 1, "sp": False, **parallel}
-    with pytest.raises(NotImplementedError, match="replicates its non-expert weights"):
+    with pytest.raises(NotImplementedError, match=why):
         dsv41.build_dsv41_config(V41_RELEASE["text_config"], {}, **sizes)
 
 

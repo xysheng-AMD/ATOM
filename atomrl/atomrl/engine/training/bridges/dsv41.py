@@ -111,16 +111,21 @@ def build_dsv41_config(
     from atomrl.models.deepseek_v41.config import DSV41Config
     from atomrl.models.deepseek_v41.megatron_moe import moe_config
 
-    if (tp, cp, etp) != (1, 1, 1):
+    if (tp, etp) != (1, 1):
         raise NotImplementedError(
             f"DeepSeek-V4.1 replicates its non-expert weights over data parallelism: "
-            f"tp, cp and etp must be 1, got {tp}, {cp}, {etp}"
+            f"tp and etp must be 1, got {tp}, {etp}"
+        )
+    if cp > 1 and pp > 1:
+        raise NotImplementedError(
+            f"DeepSeek-V4.1 runs context parallelism at PP=1 only, got cp {cp}, pp {pp}"
         )
     _require_dsv4_megatron()
     cfg = DSV41Config.from_hf(hf)
     if cfg.n_layers % pp:
         raise ValueError(f"{cfg.n_layers} layers do not split evenly over PP {pp}")
     overrides = {
+        "context_parallel_size": cp,
         "dsv4_mode": True,
         "dsv4_hc_mult": cfg.hc_mult,
         "freeze_e_score_correction_bias": True,
@@ -134,6 +139,13 @@ def build_dsv41_config(
         ),
     }
     return moe_config(cfg, ep=ep, pp=pp, **overrides)
+
+
+def sequence_alignment(tfcfg) -> int:
+    """What the engine rounds a context-parallel span's length up to, half of it: it doubles this.
+    128 tokens hold the window the next rank reads back into and split no group a compressor pools.
+    Without context parallelism any length runs."""
+    return 64 if tfcfg.context_parallel_size > 1 else 1
 
 
 def stage_layers(n_layers: int, pp: int, pp_rank: int) -> tuple[int, int]:
@@ -155,7 +167,9 @@ def megatron_model_class() -> type:
         ``[1, tokens]``. V4.1 attention reads a tensor row as one sequence, so a
         microbatch of several sequences (``cu_seqlens``, PP=1 only) runs as a
         ``[b, longest]`` batch, each right-padded; everything V4.1 computes is
-        causal, so a sequence's tokens never see its padding. The last stage
+        causal, so a sequence's tokens never see its padding. With context
+        parallelism a microbatch is this rank's span of one sequence
+        (``models.deepseek_v41.context_parallel``). The last stage
         returns the fp32 hidden states ``[1, tokens, dim]`` its head projects
         (``output_head``: the engine takes the log-probs from them a chunk at a
         time), any other the stream for the next stage, whose input the schedule
@@ -196,7 +210,15 @@ def megatron_model_class() -> type:
             cu = getattr(packed_seq_params, "cu_seqlens_q", None)
             if cu is None or cu.numel() <= 2:
                 return self.stage(
-                    input_ids, stream, return_hidden=self.post_process, routes=routes
+                    input_ids,
+                    stream,
+                    return_hidden=self.post_process,
+                    routes=routes,
+                    shard=self._shard(input_ids.shape[1]),
+                )
+            if self._shard(0) is not None:
+                raise NotImplementedError(
+                    "V4.1 runs one sequence per microbatch under context parallelism"
                 )
             if not (self.pre_process and self.post_process):
                 raise NotImplementedError(
@@ -216,6 +238,22 @@ def megatron_model_class() -> type:
             return torch.cat(
                 [hidden[b, : end - start] for b, (start, end) in enumerate(spans)]
             ).unsqueeze(0)
+
+        def _shard(self, tokens: int):
+            """The span of the sequence `tokens` of it on this rank are; None without context
+            parallelism."""
+            size = getattr(self.config, "context_parallel_size", 1)
+            if size == 1:
+                return None
+            from megatron.core import parallel_state as mpu
+
+            from atomrl.models.deepseek_v41.context_parallel import ContextShard
+
+            rank, group = (
+                mpu.get_context_parallel_rank(),
+                mpu.get_context_parallel_group(),
+            )
+            return ContextShard(rank, size, tokens, group)
 
         def _adapters(self) -> dict:
             return {
