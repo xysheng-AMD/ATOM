@@ -33,6 +33,7 @@ from torch.utils.checkpoint import checkpoint
 
 from atomrl.models.deepseek_v41 import ops
 from atomrl.models.deepseek_v41.config import AttnMode, DSV41Config, LayerSpec
+from atomrl.models.deepseek_v41.context_parallel import ContextShard
 from atomrl.models.deepseek_v41.engram import Engram, EngramHasher, EngramLayout
 
 FP8_BLOCK = 32
@@ -63,12 +64,15 @@ class QuantPoints:
 
 @dataclass
 class SharedAttention:
-    """What sources hand to the layers after them within one forward."""
+    """What sources hand to the layers after them within one forward, and with context parallelism
+    the span of the sequence this rank runs (`shard`). `compress_kv` and `index_k` then cover the
+    whole sequence, `topk_idxs` and `candidates` this rank's queries."""
 
     compress_kv: Tensor | None = None
     index_k: Tensor | None = None
     topk_idxs: Tensor | None = None
     candidates: Tensor | None = None
+    shard: ContextShard | None = None
 
 
 class RMSNorm(nn.Module):
@@ -121,12 +125,17 @@ def rotate(
     return torch.cat([head, tail], dim=-1)
 
 
-def window_topk_idxs(window: int, bsz: int, seqlen: int, device) -> Tensor:
-    end = torch.arange(seqlen, device=device).unsqueeze(1)
+def window_topk_idxs(
+    window: int, bsz: int, seqlen: int, device, start: int = 0, before: int = 0
+) -> Tensor:
+    """The KV rows each query's window covers, -1 where the sequence has not begun. With context
+    parallelism the queries are the sequence's [start, start + seqlen), and row 0 of the KV is
+    `before` positions ahead of the first."""
+    end = torch.arange(start, start + seqlen, device=device).unsqueeze(1)
     idxs = (end - window + 1).clamp(0) + torch.arange(
-        min(seqlen, window), device=device
+        min(start + seqlen, window), device=device
     )
-    idxs = torch.where(idxs > end, -1, idxs)
+    idxs = torch.where(idxs > end, -1, idxs - start + before)
     return idxs.int().unsqueeze(0).expand(bsz, -1, -1).contiguous()
 
 
@@ -242,25 +251,30 @@ class Indexer(nn.Module):
     ) -> Tensor:
         """No gradient reaches the indexer -- what it returns is a discrete top-k -- so it
         runs without autograd, and over chunks of `INDEXER_QUERY_CHUNK` queries: at a ratio-1
-        layer the score of a whole sequence is [s, heads, s]."""
-        seqlen, ratio, rd = x.size(1), self.ratio, self.rope_dim
+        layer the score of a whole sequence is [s, heads, s]. With context parallelism the queries
+        are this rank's and the keys the sequence's."""
+        seqlen, ratio, rd, shard = x.size(1), self.ratio, self.rope_dim, shared.shard
+        start, total = (0, seqlen) if shard is None else (shard.start, shard.total)
         if self.owns_k and latent is not None:
             k = self.k_norm(self.wk(latent))
             k = self._q4(rotate(k, freqs[: seqlen - seqlen % ratio : ratio], rd))
-            shared.index_k = k
+            shared.index_k = k if shard is None else shard.gather(k)
         q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
         q = self._q4(rotate(q, freqs[:seqlen], rd))
-        index_k = shared.index_k[:, : seqlen // ratio]
+        index_k = shared.index_k[:, : total // ratio]
         weights = self.weights_proj(x) * (self.softmax_scale * self.n_heads**-0.5)
-        positions = torch.arange(seqlen // ratio, device=x.device)
-        topk = min(self.index_topk, seqlen // ratio)
+        positions = torch.arange(total // ratio, device=x.device)
+        topk = min(self.index_topk, total // ratio)
         idxs, candidates = [], []
-        for start in range(0, seqlen, INDEXER_QUERY_CHUNK):
-            rows = slice(start, min(start + INDEXER_QUERY_CHUNK, seqlen))
+        for first in range(0, seqlen, INDEXER_QUERY_CHUNK):
+            rows = slice(first, min(first + INDEXER_QUERY_CHUNK, seqlen))
             score = torch.einsum("bshd,btd->bsht", q[:, rows], index_k)
             score = (score.relu() * weights[:, rows].unsqueeze(-1)).sum(dim=2)
             compress_lens = (
-                torch.arange(rows.start + 1, rows.stop + 1, device=x.device) // ratio
+                torch.arange(
+                    start + rows.start + 1, start + rows.stop + 1, device=x.device
+                )
+                // ratio
             ).unsqueeze(-1)
             score = score.masked_fill(positions >= compress_lens, -torch.inf)
             if self.is_candidate_source:
@@ -356,13 +370,17 @@ class Attention(nn.Module):
             cfg.beta_slow,
         )
 
-    def freqs(self, seqlen: int, device) -> Tensor:
+    def freqs(self, seqlen: int, device, start: int = 0) -> Tensor:
         dim, orig, theta, factor, bf, bs = self._rope
-        return precompute_freqs_cis(dim, seqlen, orig, theta, factor, bf, bs).to(device)
+        end = start + seqlen
+        freqs = precompute_freqs_cis(dim, end, orig, theta, factor, bf, bs)
+        return freqs[start:].to(device)
 
     def forward(self, x: Tensor, shared: SharedAttention) -> Tensor:
         bsz, seqlen, _ = x.size()
-        rd, freqs = self.rope_dim, self.freqs(seqlen, x.device)
+        shard = shared.shard
+        start = 0 if shard is None else shard.start
+        rd, freqs = self.rope_dim, self.freqs(seqlen, x.device, start)
         qr = self.q_norm(self.wq_a(x))
         q = rotate(
             self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim)), freqs, rd
@@ -374,7 +392,13 @@ class Attention(nn.Module):
             kv,
             lambda t: ops.fp8_fake_quant(t, FP8_BLOCK, pow2_scale=True),
         )
-        topk_idxs = window_topk_idxs(self.window, bsz, seqlen, x.device)
+        before = 0
+        if shard is not None:
+            before = self.window - 1
+            kv = torch.cat([shard.previous_tail(kv, before), kv], dim=1)
+        topk_idxs = window_topk_idxs(
+            self.window, bsz, seqlen, x.device, start=start, before=before
+        )
         if self.ratio:
             compress_kv, compress_idxs = self._compress(
                 x, qr, freqs, kv.size(1), shared
@@ -395,8 +419,12 @@ class Attention(nn.Module):
     def _compress(
         self, x: Tensor, qr: Tensor, freqs: Tensor, offset: int, shared: SharedAttention
     ):
-        seqlen, ratio = x.size(1), self.ratio
-        compress_len = seqlen // ratio
+        seqlen, ratio, shard = x.size(1), self.ratio, shared.shard
+        if shard is not None and seqlen % ratio:
+            raise ValueError(
+                f"a context-parallel span of {seqlen} tokens splits a group of {ratio}"
+            )
+        compress_len = (seqlen if shard is None else shard.total) // ratio
         latent = self.compressor(x) if self.compressor is not None else None
         if self.indexer is None:
             idxs = shared.topk_idxs
@@ -415,7 +443,7 @@ class Attention(nn.Module):
                 latent,
                 lambda t: ops.fp4_fake_quant(t, KV_FP4_BLOCK, "e4m3"),
             )
-            shared.compress_kv = latent
+            shared.compress_kv = latent if shard is None else shard.gather(latent)
         if self.compressor is not None and latent is None:
             shared.compress_kv = x.new_zeros(x.size(0), 0, self.head_dim)
         return shared.compress_kv[:, :compress_len], idxs
@@ -747,9 +775,10 @@ def _run_layer(
     routes: Tensor | None,
     h: Tensor,
     pre_mix: Tensor,
+    shard: ContextShard | None,
     *fields,
 ):
-    shared = SharedAttention(*fields)
+    shared = SharedAttention(*fields, shard=shard)
     if layer.engram is not None:
         h = layer.engram(h, hashes[:, :, layer.engram.hash_index, :])
     h, pre_mix = layer(h, pre_mix, shared, routes)
@@ -760,8 +789,10 @@ def _run_engram(layer: Block, hashes: Tensor, h: Tensor) -> Tensor:
     return layer.engram(h, hashes[:, :, layer.engram.hash_index, :])
 
 
-def _run_attn(layer: Block, h: Tensor, pre_mix: Tensor, *fields):
-    shared = SharedAttention(*fields)
+def _run_attn(
+    layer: Block, h: Tensor, pre_mix: Tensor, shard: ContextShard | None, *fields
+):
+    shared = SharedAttention(*fields, shard=shard)
     h, attn_pre = layer.attn_part(h, pre_mix, shared)
     return (h, attn_pre, *(getattr(shared, f) for f in SHARED_FIELDS))
 
@@ -772,6 +803,7 @@ def _recompute_layer(
     routes: Tensor | None,
     h: Tensor,
     pre_mix: Tensor,
+    shard: ContextShard | None,
     *fields,
 ):
     """`_run_layer` under the layer's reentrant checkpoint: run first without grad, then again
@@ -782,11 +814,11 @@ def _recompute_layer(
     `routes` go in as an input like the rest, so every forward of the FFN picks the same experts.
     """
     if not torch.is_grad_enabled():
-        return _run_layer(layer, hashes, routes, h, pre_mix, *fields)
+        return _run_layer(layer, hashes, routes, h, pre_mix, shard, *fields)
     if layer.engram is not None:
         h = checkpoint(_run_engram, layer, hashes, h, use_reentrant=True)
     h, attn_pre, *fields = checkpoint(
-        _run_attn, layer, h, pre_mix, *fields, use_reentrant=True
+        _run_attn, layer, h, pre_mix, shard, *fields, use_reentrant=True
     )
     h, pre_mix = checkpoint(
         Block.ffn_part, layer, h, attn_pre, routes, use_reentrant=True
@@ -887,12 +919,14 @@ class DSV41Stage(nn.Module):
         stream: Tensor | None = None,
         return_hidden: bool = False,
         routes: Tensor | None = None,
+        shard: ContextShard | None = None,
     ) -> Tensor:
         """input_ids [b, s] (every stage: Engram hashes them); `stream` is the previous stage's
         output. Returns fp32 logits [b, s, vocab] from the last stage -- or with `return_hidden`
         the fp32 hidden states [b, s, dim] the head projects, for a caller that applies
         `head.weight` itself a chunk of positions at a time. `routes` [b, s, this stage's layers,
-        top_k] are the experts each of its layers replays (R3), in layer order."""
+        top_k] are the experts each of its layers replays (R3), in layer order. With `shard`,
+        input_ids, `routes` and what comes back are this rank's span of the sequence."""
         if routes is not None and routes.shape[2] != len(self.layers):
             raise ValueError(
                 f"routes for {routes.shape[2]} layers given to a stage of {len(self.layers)}"
@@ -907,7 +941,12 @@ class DSV41Stage(nn.Module):
             )
         else:
             h, pre_mix = unpack_stream(stream)
-        hashes = self.hasher(input_ids) if self.hasher is not None else None
+        hashes = None
+        if self.hasher is not None and shard is None:
+            hashes = self.hasher(input_ids)
+        elif self.hasher is not None:  # an n-gram reaches back into the previous span
+            hashes = self.hasher(shard.gather(input_ids))
+            hashes = hashes[:, shard.start : shard.start + shard.length]
         fields = (None,) * len(SHARED_FIELDS)
         for i, (key, layer) in enumerate(self.layers.items()):
             r = None if routes is None else routes[:, :, i]
@@ -920,10 +959,20 @@ class DSV41Stage(nn.Module):
             if self.recompute and torch.is_grad_enabled():
                 run = _recompute_layer if self.recompute_parts else _run_layer
                 h, pre_mix, *fields = checkpoint(
-                    run, layer, hashes, r, h, pre_mix, *fields, use_reentrant=True
+                    run,
+                    layer,
+                    hashes,
+                    r,
+                    h,
+                    pre_mix,
+                    shard,
+                    *fields,
+                    use_reentrant=True,
                 )
             else:
-                h, pre_mix, *fields = _run_layer(layer, hashes, r, h, pre_mix, *fields)
+                h, pre_mix, *fields = _run_layer(
+                    layer, hashes, r, h, pre_mix, shard, *fields
+                )
         if not self.post_process:
             return pack_stream(h, pre_mix)
         h = self.norm(Block.hc_pre(h, pre_mix)).float()
