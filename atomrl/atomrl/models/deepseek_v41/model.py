@@ -40,6 +40,7 @@ FP8_BLOCK = 32
 FP4_BLOCK = 32
 KV_FP4_BLOCK = 16
 INDEXER_QUERY_CHUNK = 1024
+INDEXER_SCORE_ROWS = 1024 * 65536
 HC_POST_CHUNK = 2048
 
 
@@ -251,8 +252,9 @@ class Indexer(nn.Module):
     ) -> Tensor:
         """No gradient reaches the indexer -- what it returns is a discrete top-k -- so it
         runs without autograd, and over chunks of `INDEXER_QUERY_CHUNK` queries: at a ratio-1
-        layer the score of a whole sequence is [s, heads, s]. With context parallelism the queries
-        are this rank's and the keys the sequence's."""
+        layer the score of a whole sequence is [s, heads, s]. Past 64k tokens the chunk shrinks to
+        keep queries x sequence, the score's size a head, within `INDEXER_SCORE_ROWS`. With context
+        parallelism the queries are this rank's and the keys the sequence's."""
         seqlen, ratio, rd, shard = x.size(1), self.ratio, self.rope_dim, shared.shard
         start, total = (0, seqlen) if shard is None else (shard.start, shard.total)
         if self.owns_k and latent is not None:
@@ -266,8 +268,9 @@ class Indexer(nn.Module):
         positions = torch.arange(total // ratio, device=x.device)
         topk = min(self.index_topk, total // ratio)
         idxs, candidates = [], []
-        for first in range(0, seqlen, INDEXER_QUERY_CHUNK):
-            rows = slice(first, min(first + INDEXER_QUERY_CHUNK, seqlen))
+        chunk = max(1, min(INDEXER_QUERY_CHUNK, INDEXER_SCORE_ROWS // total))
+        for first in range(0, seqlen, chunk):
+            rows = slice(first, min(first + chunk, seqlen))
             score = torch.einsum("bshd,btd->bsht", q[:, rows], index_k)
             score = (score.relu() * weights[:, rows].unsqueeze(-1)).sum(dim=2)
             compress_lens = (

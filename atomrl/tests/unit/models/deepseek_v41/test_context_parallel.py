@@ -158,3 +158,28 @@ def test_a_span_shorter_than_the_window_is_refused():
     shard = ContextShard(0, 2, 4)
     with pytest.raises(ValueError, match="shorter than"):
         shard.previous_tail(torch.zeros(1, 4, 8), TINY["window_size"] - 1)
+
+
+def test_a_long_sequence_is_scored_in_smaller_chunks_to_the_same_choice(monkeypatch):
+    """Past `INDEXER_SCORE_ROWS` the chunk of queries shrinks, or one score of a 256k sequence takes
+    16 GiB; what each query picks, and all after it, stays."""
+    monkeypatch.setattr(model_module, "INDEXER_QUERY_CHUNK", QUERY_CHUNK)
+    whole = _run(None, False, False, False)
+    limit, scored = 2 * TOTAL, []
+    monkeypatch.setattr(model_module, "INDEXER_SCORE_ROWS", limit, raising=False)
+    einsum = torch.einsum
+
+    def spy(equation, *operands):
+        out = einsum(equation, *operands)
+        if equation == "bshd,btd->bsht":
+            scored.append(out.size(1) * out.size(3))
+        return out
+
+    monkeypatch.setattr(torch, "einsum", spy)
+    small = _run(None, False, False, False)
+    assert scored and max(scored) <= limit
+    for what in ("picked", "blocks", "grads"):
+        assert small[what].keys() == whole[what].keys() and whole[what]
+        for name, x in whole[what].items():
+            assert torch.equal(small[what][name], x), name
+    assert torch.equal(small["logits"], whole["logits"])
