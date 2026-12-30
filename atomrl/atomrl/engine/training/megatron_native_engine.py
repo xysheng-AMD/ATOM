@@ -15,6 +15,7 @@ are reconstructed with a differentiable CP all-reduce.
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import logging
 import math
@@ -2893,6 +2894,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
         """Load a Megatron dist-checkpoint (auto-resharded to current topology)."""
         import megatron.core.dist_checkpointing as dc
 
+        # The optimizer states are first allocated here. Left in the segments the setup cached,
+        # they would keep those from ever going back to the device. The gradient buffers go too:
+        # the next update brings them back.
+        self.release_grad_buffers()
+        gc.collect()
+        torch.cuda.empty_cache()
         sharded_sd = self._dist_sharded_state_dict(is_loading=True)
         sharded_sd["global_step"] = 0
         loaded = dc.load(sharded_sd, str(local_path))

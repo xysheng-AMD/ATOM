@@ -110,6 +110,7 @@ def _engine(cls, w: torch.Tensor):
     e.module = SimpleNamespace(sharded_state_dict=dict, load_state_dict=lambda sd: None)
     e.optimizer = _DistOpt(w)
     e.lr_scheduler = None
+    e._ddp = None
     e._patch_hybrid_optimizer_checkpoint_load = lambda: None
     return e
 
@@ -143,6 +144,40 @@ def test_save_gathers_on_gloo_and_load_verifies_the_masters(
     store["optimizer"]["main"][32:] = 0  # what the RCCL half-gather saved
     with pytest.raises(RuntimeError, match="main params do not match"):
         _engine(cls, w).load_dist_checkpoint(str(tmp_path))
+
+
+def test_native_load_empties_the_allocator_before_the_optimizer_states(
+    store, tmp_path, monkeypatch
+) -> None:
+    """The optimizer states are allocated during the load: the gradient buffers and the
+    allocator's cache must be gone by then, and the next update must get its buffers back.
+    """
+    w = torch.randn(64)
+    cls = _engines()[1]
+    _engine(cls, w).save_dist_checkpoint(str(tmp_path), global_step=5)
+    e = _engine(cls, w)
+    grads = SimpleNamespace(grad_data=torch.ones(16))
+    main_grad = grads.grad_data[4:8]
+    e._ddp = SimpleNamespace(
+        buffers=[grads], zero_grad_buffer=lambda: grads.grad_data.zero_()
+    )
+    storage = grads.grad_data.untyped_storage()
+    seen: list[tuple[str, int]] = []
+    states = e.optimizer.sharded_state_dict
+    monkeypatch.setattr(
+        torch.cuda, "empty_cache", lambda: seen.append(("cache", storage.nbytes()))
+    )
+    e.optimizer.sharded_state_dict = lambda *args, **kwargs: (
+        seen.append(("states", storage.nbytes())),
+        states(*args, **kwargs),
+    )[1]
+
+    assert e.load_dist_checkpoint(str(tmp_path)) == 5
+
+    assert seen[:2] == [("cache", 0), ("states", 0)]
+    e._zero_grad_buffer()
+    main_grad.fill_(5.0)
+    assert grads.grad_data.tolist() == [0.0] * 4 + [5.0] * 4 + [0.0] * 8
 
 
 def _opt_with(main: torch.Tensor | None, model: torch.Tensor, *, offloaded=None):
